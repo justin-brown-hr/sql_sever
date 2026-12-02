@@ -1,3 +1,13 @@
+> **Correction (December 1, 2026) — superseded by R16, do not use R15.**
+> - Only the SDAT rows in section 2 came from the client's document. The MA rows they
+>   were tested against were made up for the test, so the MA spellings and house
+>   numbers below are illustrations, not findings about the client's data. In the
+>   test, SDAT 1426 loaded under R14, so its rejection was not reproduced.
+> - R15 broke three cases: C Number condo units where the MA rows have a StreetSuffix,
+>   one-address MultiFamily accounts with suffixes (became Complexes), and SDAT rows
+>   with the bare number of an account whose MA rows all have suffixes (Review).
+> - The stated reason for the 12% longer run was not measured.
+
 # November 19 R15 — layout of 11/17/2026 and valid records sent to Review
 
 Send **UPR_Main_Loader_2026-11-19_R15.zip**:
@@ -38,16 +48,16 @@ should seed the rest.
 
 ## 2. Valid records sent to Review — cause and fix
 
-We loaded your samples, as shown in the document, with R14 and with R15.
+We loaded the document's SDAT rows with R14 and with R15, against test MA rows.
 
 ### SDAT rows (1426, 1348, 1352, 1402)
 
-CondoUnit NULL was not the cause. These SDAT rows were rejected because their
-**account number also exists in MA, but no MA row of that account has the same
-street address**. Before R15 the only option was Review (`NO_ADDRESS_MATCH`). In
-our test with R14, every SDAT row like this went to Review:
+In R14, CondoUnit plays no part in this rejection. An SDAT row with a valid account
+and address gets `NO_ADDRESS_MATCH` only when its **account number also exists in MA
+and no valid MA row of that account has the same street address**. Which MA address
+each of your samples has is not known to us. Test cases:
 
-| Situation (SDAT vs MA, same account) | Example | R14 | R15 |
+| Situation (SDAT vs MA, same account) | Test example (MA side made up) | R14 | R15 |
 |---|---|---|---|
 | Same address | 13123 SUNCREST AVE | Loaded | Loaded |
 | Direction in the street name | `OLD BALTIMORE` vs `W OLD BALTIMORE` | Review | Joins the MA Property |
@@ -129,8 +139,8 @@ sample rows:
 
 - Your layout as sent: the four REF seed INSERTs fail with Msg 515. The fixed copy
   seeds all of them.
-- All document samples load, with the placements in the table above. None is in
-  Review_Q. An unchanged rerun writes nothing.
+- The document's SDAT rows load against the test MA rows as in the table above. None
+  is in Review_Q. An unchanged rerun writes nothing.
 - All metadata columns are filled on every table, including UPR_ADDRESS,
   UPR_CONTACT, CONTACT, AuditLog and UPRSTATUSHISTORY.
 - On the standard test data (which has no such samples), R15 gives exactly the same
@@ -141,7 +151,6 @@ sample rows:
   respelled or different address:
   - R14 sent all 8,000 to Review.
   - R15 loaded them and sent only the 3 invalid rows to Review.
-  - R15 took about 12% longer, mainly because it loads those extra rows and fills
-    the new metadata columns.
+  - R15 took about 12% longer in one run each (the cause was not measured).
 
 Not yet run on your database.

@@ -5,9 +5,13 @@ SQL Server integration that loads **AddressMaster** and **SDAT** into the **hier
 **Model:** `docs/NewUPRTABLEUSED.docx` + `docs/Response.docx` (COMPLEX).  
 **Old flat model** archived under `legacy/` for reference only - do not run it.
 
-Latest delivery: [November 19 R15](CLIENT_MAIN_LOADER_2026-11-19.md) — record layout of
+Latest delivery: [December 1 R16](CLIENT_MAIN_LOADER_2026-12-01.md) — SDAT condo records without
+CondoUnit are flagged Properties (`PROPERTY.CondoUnitNullFlag`), Condos always have unit numbers,
+statistics (`scripts/report_condo_unit_null_flag.sql`), R15 corrections. Send
+`UPR_Main_Loader_2026-12-01_R16.zip`.
+Superseded: [November 19 R15](CLIENT_MAIN_LOADER_2026-11-19.md) — record layout of
 11/17/2026 and valid SDAT/MA records no longer sent to Review (`SDAT_MA_MATCH` tiers, MA
-StreetSuffix, source text 'NULL'). Send `UPR_Main_Loader_2026-11-19_R15.zip`.
+StreetSuffix, source text 'NULL').
 Previous: [November 11 R14](CLIENT_MAIN_LOADER_2026-11-11.md) — listing speed, search by address
 (`scripts/search_upr_by_address.sql`).
 R13 [data structure changes and index review](CLIENT_MAIN_LOADER_2026-11-06.md) still applies;
@@ -29,7 +33,8 @@ layout-check lists are regenerated from the DDL with `tools/regen_audit_images.p
 ```
 SQL/
 ├── DELIVERY.md                    # Delivery package overview
-├── CLIENT_MAIN_LOADER_2026-11-19.md # Current client run guide (R15)
+├── CLIENT_MAIN_LOADER_2026-12-01.md # Current client run guide (R16)
+├── CLIENT_MAIN_LOADER_2026-11-19.md # R15 (superseded, corrected)
 ├── CLIENT_MAIN_LOADER_2026-11-11.md # R14 listing speed + search by address
 ├── CLIENT_MAIN_LOADER_2026-11-06.md # R13 data structure changes + index review
 ├── ddl/

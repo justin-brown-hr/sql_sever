@@ -1,3 +1,25 @@
+# Current — December 1 R16 CondoUnitNullFlag + R15 corrections
+
+Client: SDAT condo records with CondoUnit NULL -> PROPERTY with new PROPERTY.CondoUnitNullFlag=1;
+every Condo must have unit numbers; statistics; and an update script (requirements still being
+completed by the client). R16: #Stage.CondoUnitNull (SDAT-only account, or MA Condo account without
+any unit number), PathType PROPERTY, type UNKNWN, no Unit; others flag 0 (pre-column rows stay NULL).
+No blank Condo Units. CONDO_UNIT_RECLASSIFY converts Condo<->flagged Property in place when safe
+(blank Units merged into root via #BlankUnit/#OverlapRepair), else review. Flag sync UPDATE.
+LOADED_AS_OTHER_TYPE guard: PROPERTY groups whose records are all linked under another root type go to
+review (R14 and earlier added one duplicate Property root per run). Summary metrics 41-55, grids,
+scripts/report_condo_unit_null_flag.sql. @SdatOnlyWithoutCondoUnit removed.
+R15 was WRONG in: StreetSuffix on MultiFamily/Apartment/Condo rows (C Number matching, one-address MF ->
+Complex) and tier-3 ties to Review; both fixed. The R15 guide/report also presented made-up MA fixture
+addresses as findings about the client's samples; corrected, real cause still unknown (query in R16 guide).
+Rerun behaviour matrix (insert-only: owner/parcel/year/type/unit/account changes not applied, removed
+records untouched) is section 6 of the R16 guide, with the decisions needed for an update script.
+Rerun at scale did not finish before R16 (SEARCH-002 guard, overlap review insert; both rewritten).
+Tests: check_condo_unit_null.py 7 (new), check_review_samples.py 4, check_cnumber_buildings.py 12,
+listing 5, closure indexes 9. Test SQL Server must be bound to 127.0.0.1 (was exposed).
+
+---
+
 # Current — November 19 R15 layout 11/17/2026 + valid records in Review
 
 Client (temp/): UPR_Layout_11_17_2026.txt (now ddl/03; DeletedInd everywhere again, REF_CONTACTTYPE

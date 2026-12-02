@@ -143,14 +143,27 @@
       longer becomes unit number 'NULL'.
     - MA StreetSuffix is part of the street number (822-H ROCKVILLE PIKE), so
       lettered shop addresses are distinct addresses.
-    - @SdatOnlyWithoutCondoUnit (default CONDO, unchanged rule) can load SDAT-only
-      rows without a CondoUnit as Properties once the client confirms.
     - Results: SDAT match-method counts and, with @ShowReviewDetail = 1, every
       Review row with its source record ID and exact reason.
+
+  December 1 R16: SDAT CondoUnit rule (client) and corrections to R15.
+    - SDAT condo records with no CondoUnit are Properties with
+      PROPERTY.CondoUnitNullFlag = 1 (Property -> Building). Others get 0.
+    - A Condo always has unit numbers: no blank Condo Units; an MA Condo account
+      without any unit number is a Property.
+    - Rerun: Condo <-> flagged Property is converted in place when safe, otherwise
+      sent to review (CONDO_UNIT_RECLASSIFY). The flag follows later SDAT/MA files.
+    - Results: CondoUnit statistics, flagged breakdown and Condo check.
+    - Source records already loaded under another parent type go to review; every
+      rerun used to add one more duplicate Property root (also before R15).
+    - R15 corrections: StreetSuffix no longer applies to MultiFamily / Apartment /
+      Condo rows (it broke C Number unit matching and one-address MultiFamily
+      Properties); SDAT rows whose account has several MA addresses at the same
+      base number load as their own Property instead of going to review.
 */
 USE UPRXDB_TEST;
 GO
-PRINT N'UPR MAIN LOADER 2026-11-19 R15';
+PRINT N'UPR MAIN LOADER 2026-12-01 R16';
 GO
 
 /* Required for filtered indexes. SSMS sets these ON, sqlcmd does not:
@@ -274,6 +287,7 @@ INSERT @LoaderColumns(TableName,ColumnName) VALUES
     (N'MAIncomingTableX1',N'XCoordinate'),
     (N'MAIncomingTableX1',N'YCoordinate'),
     (N'MAIncomingTableX1',N'ZipCode'),
+    (N'PROPERTY',N'CondoUnitNullFlag'),
     (N'PROPERTY',N'CreationDate'),
     (N'PROPERTY',N'CreationUserID'),
     (N'PROPERTY',N'DeletedInd'),
@@ -495,6 +509,7 @@ INSERT @SuppliedColumns(TableName,ColumnName) VALUES
     (N'EXTERNAL_IDENTIFIER_XREF',N'IdentifierValue'),
     (N'EXTERNAL_IDENTIFIER_XREF',N'SourceSystem'),
     (N'EXTERNAL_IDENTIFIER_XREF',N'UPRID'),
+    (N'PROPERTY',N'CondoUnitNullFlag'),
     (N'PROPERTY',N'CreationDate'),
     (N'PROPERTY',N'CreationUserID'),
     (N'PROPERTY',N'DeletedInd'),
@@ -916,13 +931,6 @@ DECLARE @ShowDetailResults BIT = 0;
 DECLARE @ShowCNumberReview BIT = 1;
 /* R15: list every row sent to Review_Q with its source record ID and reason. */
 DECLARE @ShowReviewDetail BIT = 1;
-/* R15: SDAT rows whose account is NOT in MA and that have no CondoUnit.
-   N'CONDO'    = load as a Condo (rule used so far, default)
-   N'PROPERTY' = load as a Property (property type UNKNWN; SDAT has no land use).
-   SDAT rows WITH a CondoUnit are always Condo units. */
-DECLARE @SdatOnlyWithoutCondoUnit NVARCHAR(10) = N'CONDO';
-IF @SdatOnlyWithoutCondoUnit NOT IN (N'CONDO', N'PROPERTY')
-    THROW 50013, N'@SdatOnlyWithoutCondoUnit must be CONDO or PROPERTY.', 1;
 
 DECLARE @RunUser     NVARCHAR(100) = SUSER_SNAME();
 DECLARE @AuditUser   NVARCHAR(100) = LEFT(COALESCE(NULLIF(LTRIM(RTRIM(CONVERT(NVARCHAR(128), SUSER_SNAME()))), N''), N'SYSTEM'),100);
@@ -1639,7 +1647,15 @@ BEGIN TRY
             ParcelNumber     = NULLIF(NULLIF(LTRIM(RTRIM(CONVERT(NVARCHAR(4000), src.ParcelNumber))), N''), N'NULL'),
             BaseStreetNumber = NULLIF(NULLIF(LTRIM(RTRIM(CONVERT(NVARCHAR(4000), src.StreetNumber))), N''), N'NULL'),
             StreetNumber     = NULLIF(NULLIF(LTRIM(RTRIM(CONVERT(NVARCHAR(4000), src.StreetNumber))), N''), N'NULL')
-                + ISNULL(N'-' + UPPER(NULLIF(NULLIF(LTRIM(RTRIM(CONVERT(NVARCHAR(4000), src.StreetSuffix))), N''), N'NULL')), N''),
+                /* R16: not for MultiFamily / Apartment / Condo land uses. Their street
+                   number is the Building (C Number, one-address MultiFamily); SDAT has
+                   no suffix column, so adding it there broke those matches in R15. */
+                + CASE WHEN UPPER(CONVERT(NVARCHAR(200), src.LUCategory)) LIKE N'%MULT%FAMILY%'
+                         OR UPPER(CONVERT(NVARCHAR(200), src.LUCategory)) LIKE N'%APART%'
+                         OR UPPER(CONVERT(NVARCHAR(200), src.LUCategory)) LIKE N'%CONDO%'
+                         OR UPPER(LTRIM(RTRIM(CONVERT(NVARCHAR(200), src.LUCategory))))
+                            IN (N'MULTI', N'MULTY', N'MULTY-FAMILY', N'APT', N'C')
+                    THEN N'' ELSE ISNULL(N'-' + UPPER(NULLIF(NULLIF(LTRIM(RTRIM(CONVERT(NVARCHAR(4000), src.StreetSuffix))), N''), N'NULL')), N'') END,
             StreetName       = NULLIF(NULLIF(LTRIM(RTRIM(CONVERT(NVARCHAR(4000), src.StreetName))), N''), N'NULL'),
             StreetType       = NULLIF(NULLIF(LTRIM(RTRIM(CONVERT(NVARCHAR(4000), src.StreetType))), N''), N'NULL'),
             Unit             = NULLIF(NULLIF(LTRIM(RTRIM(CONVERT(NVARCHAR(4000), src.Unit))), N''), N'NULL'),
@@ -1750,11 +1766,11 @@ BEGIN TRY
         END,
         ZipCode              = dbo.fn_UPR_NormalizeZipCode(s.PremisesZipCode),
         PropertyTypeRaw      = CAST(NULL AS NVARCHAR(50)),
-        /* SDAT has no land use. Rows with a CondoUnit are condos; without one the
-           @SdatOnlyWithoutCondoUnit switch decides (MA overrides shared accounts). */
+        /* SDAT has no land use. R16 (client rule): an SDAT row with a CondoUnit is a
+           condo; without one it is a Property, flagged CondoUnitNullFlag = 1.
+           MA still decides accounts that MA also has. */
         PropertyType         = CONVERT(NVARCHAR(6), CASE
-            WHEN s.CondoUnit IS NULL AND @SdatOnlyWithoutCondoUnit = N'PROPERTY' THEN NULL
-            ELSE N'CONDO' END),
+            WHEN s.CondoUnit IS NULL THEN NULL ELSE N'CONDO' END),
         OwnerName            = NULLIF(LTRIM(RTRIM(CAST(s.Owner AS NVARCHAR(200)))), N''),
         YearBuilt            = TRY_CONVERT(SMALLINT, s.YearBuilt),
         DwellingUnits        = TRY_CONVERT(INT, s.DwellingUnits),
@@ -1858,7 +1874,9 @@ CREATE TABLE #Stage (
     SourceFullAddress       NVARCHAR(300) NULL,
     /* R15: spelling-tolerant street key and how a shared-account SDAT row was placed. */
     LooseStreetKey          NVARCHAR(260) NULL,
-    SdatMatchMethod         VARCHAR(30)  NULL
+    SdatMatchMethod         VARCHAR(30)  NULL,
+    /* R16: SDAT condo record without CondoUnit, loaded as a flagged Property. */
+    CondoUnitNull           BIT          NOT NULL CONSTRAINT DF_Stage_CondoUnitNull DEFAULT (0)
 );
 
 INSERT INTO #Stage (
@@ -1897,17 +1915,30 @@ CREATE INDEX IX_Stage_Account_Source ON #Stage (AccountNumber, SourceSystem);
 
 /* SEARCH-002: do not silently split an existing hierarchy whose old normalizer
    discarded account digits. Reconcile affected source links/accounts first. */
+/* R16: same rule, written so a rerun does not call the function per joined row.
+   Only an account that differs from its own normalized form can match the second
+   case; only 9-12 digit incoming accounts can match the first. */
+IF OBJECT_ID('tempdb..#OldAccount') IS NOT NULL DROP TABLE #OldAccount;
+SELECT n.UPRID, n.Norm INTO #OldAccount
+FROM (SELECT u.UPRID, u.AccountNumber, Norm = dbo.fn_UPR_NormalizeSDATAccount(u.AccountNumber)
+      FROM dbo.UPR u WHERE u.AccountNumber IS NOT NULL) n
+WHERE n.Norm <> n.AccountNumber;
 IF EXISTS (
     SELECT 1 FROM #Stage s
     JOIN dbo.EXTERNAL_IDENTIFIER_XREF x ON x.SourceSystem = s.SourceSystem
         AND x.IdentifierType = N'SOURCE_RECORD_ID' AND x.IdentifierValue = s.SourceRecordID
     JOIN dbo.UPR_CLOSURE cl ON cl.DescendantUPRID = x.UPRID
     JOIN dbo.UPR u ON u.UPRID = cl.AncestorUPRID
-    WHERE (LEN(s.AccountNumber) BETWEEN 9 AND 12
+    WHERE LEN(s.AccountNumber) BETWEEN 9 AND 12
       AND s.AccountNumber NOT LIKE N'%[^0-9]%'
-      AND u.AccountNumber = RIGHT(s.AccountNumber, 8))
-       OR (u.AccountNumber <> s.AccountNumber
-           AND dbo.fn_UPR_NormalizeSDATAccount(u.AccountNumber) = s.AccountNumber)
+      AND u.AccountNumber = RIGHT(s.AccountNumber, 8)
+)
+OR EXISTS (
+    SELECT 1 FROM #OldAccount o
+    JOIN dbo.UPR_CLOSURE cl ON cl.AncestorUPRID = o.UPRID
+    JOIN dbo.EXTERNAL_IDENTIFIER_XREF x ON x.UPRID = cl.DescendantUPRID AND x.IdentifierType = N'SOURCE_RECORD_ID'
+    JOIN #Stage s ON s.SourceSystem = x.SourceSystem AND s.SourceRecordID = x.IdentifierValue
+        AND s.AccountNumber = o.Norm
 )
     THROW 50002, 'Existing source links use a truncated account or newly normalized formatted account. Reconcile UPR accounts and source mappings before loading.', 1;
 
@@ -2056,6 +2087,15 @@ FROM #Stage s
 WHERE s.IsValid = 1
   AND (s.SourceSystem = N'ADDRESS_MASTER' OR s.HasMAAccount = 0 OR s.IsComplexAccount = 1);
 
+/* R16: a Condo must have unit numbers. An MA Condo account with no unit number on
+   any of its MA or SDAT rows is loaded as a Property instead. */
+UPDATE s SET PathType = N'PROPERTY',
+    GroupKey = N'PROPERTY|' + s.AccountNumber + N'|' + ISNULL(s.NormalizedFullAddress, N'')
+FROM #Stage s
+WHERE s.IsValid = 1 AND s.SourceSystem = N'ADDRESS_MASTER' AND s.PathType = N'CONDO'
+  AND NOT EXISTS (SELECT 1 FROM #Stage u WHERE u.AccountNumber = s.AccountNumber AND u.IsValid = 1
+                  AND COALESCE(u.CondoUnit, u.UnitNumber) IS NOT NULL);
+
 /* MA groups exist before shared SDAT accounts are considered. SDAT never
    gets its default Condo classification when MA already owns the account.
    SDAT_MA_MATCH_BEGIN
@@ -2067,8 +2107,8 @@ WHERE s.IsValid = 1
      3 STREET_SPELLING same street apart from spaces/punctuation/direction word
                        (R15; joins the MA Building's address)
      4 ACCOUNT_ONLY    no address match, but the account has ONE MA group (R15)
-   Several MA groups at the best tier = AMBIGUOUS_CANDIDATES (review). No MA
-   group at all, or several groups without an address match = OWN_PROPERTY: the
+   Several MA groups at tier 0-2 = AMBIGUOUS_CANDIDATES (review). No MA group at
+   all, or several groups without an exact address match = OWN_PROPERTY: the
    row is loaded as its own Property at its SDAT address (R15; before R15 these
    rows went to Review_Q as NO_ADDRESS_MATCH). */
 /* The spelling key is needed only on accounts with an SDAT row that has no
@@ -2137,13 +2177,23 @@ OUTER APPLY (
 ) acct
 WHERE sd.IsValid = 1 AND sd.SourceSystem = N'KDAT' AND sd.HasMAAccount = 1
   AND sd.IsComplexAccount = 0 AND sd.GroupKey IS NULL
-  AND (m.StageKey IS NULL OR m.MatchTier = 4);
+  AND (m.StageKey IS NULL OR m.MatchTier >= 3);
 
 UPDATE sd SET IsValid = 0, ReviewReason = N'AMBIGUOUS_CANDIDATES'
 FROM #Stage sd
 WHERE sd.IsValid = 1 AND sd.SourceSystem = N'KDAT' AND sd.HasMAAccount = 1
   AND sd.IsComplexAccount = 0 AND sd.GroupKey IS NULL;
 /* SDAT_MA_MATCH_END */
+
+/* CONDO_UNIT_NULL_BEGIN
+   R16 (client rule): SDAT condo records with no CondoUnit are Properties, flagged
+   PROPERTY.CondoUnitNullFlag = 1. A condo record is an SDAT row on an account MA
+   does not have, or one on an MA Condo account without any unit number. SDAT rows
+   on other MA accounts follow MA's land use and are not condo records. */
+UPDATE #Stage SET CondoUnitNull = 1
+WHERE SourceSystem = N'KDAT' AND IsValid = 1 AND CondoUnit IS NULL AND PathType = N'PROPERTY'
+  AND (HasMAAccount = 0 OR PropertyType = N'CONDO');
+/* CONDO_UNIT_NULL_END */
 
 /* R11 C Number Buildings. A C-number MA account with a MultiFamily/Apartment
    row is a candidate Complex; its distinct MA street addresses are candidate
@@ -2303,8 +2353,8 @@ UPDATE s SET ClassificationReason = CASE
     WHEN IsAddressMatchedUnit = 1 THEN N'SDAT condo matched by street address to a validated C Number Building: Unit'
     WHEN IsComplexAccount = 1 THEN N'MA multifamily/apartment account with multiple street addresses: Complex'
     WHEN SourceSystem = N'ADDRESS_MASTER' THEN N'MA record type and address determine the parent'
+    WHEN CondoUnitNull = 1 THEN N'SDAT condo record without CondoUnit: Property, CondoUnitNullFlag = 1'
     WHEN HasMAAccount = 1 THEN N'SDAT matched the MA parent; MA classification takes precedence'
-    WHEN PathType = N'PROPERTY' THEN N'SDAT-only account without CondoUnit: Property (@SdatOnlyWithoutCondoUnit)'
     ELSE N'SDAT-only account: Condo' END
 FROM #Stage s;
 
@@ -2447,6 +2497,7 @@ SELECT
     /* Neither incoming table supplies a community name. */
     CommunityName = CAST(NULL AS VARCHAR(200)),
     ParcelID = MAX(CASE WHEN s.IsAddressMatchedUnit = 0 THEN s.ParcelID END),
+    CondoUnitNullFlag = MAX(CONVERT(INT, s.CondoUnitNull)),
     EntityTypeID = CASE s.PathType
         WHEN N'COMPLEX' THEN @EtComplex
         WHEN N'CONDO' THEN @EtCondo
@@ -2457,6 +2508,8 @@ FROM #Stage s
 WHERE s.IsValid = 1
   AND s.GroupKey IS NOT NULL
 GROUP BY s.GroupKey, s.PathType;
+/* R16: joined by GroupKey several times below; without it Step 7 is quadratic. */
+CREATE CLUSTERED INDEX IX_ParentGroup_GroupKey ON #ParentGroup (GroupKey);
 
 /* Repair a source-proven, single old Condo root in place when MA now proves
    this account is a Complex. Preserve UPR/building/unit IDs and XREFs. Named
@@ -2587,6 +2640,155 @@ WHERE NOT EXISTS (SELECT 1 FROM #Stage s WHERE s.GroupKey = g.GroupKey AND s.IsV
 SET @ValidRows = (SELECT COUNT(*) FROM #Stage WHERE IsValid = 1);
 SET @InvalidRows = (SELECT COUNT(*) FROM #Stage WHERE IsValid = 0);
 
+/* CONDO_UNIT_RECLASSIFY_BEGIN
+   R16: the CondoUnit rule on records an earlier run already loaded. The root keeps
+   its UPRID, Building, address, contact and source links:
+     TO_PROPERTY  existing Condo root, its records now have no CondoUnit
+     TO_CONDO     flagged Property root, its records now have a CondoUnit
+   Only when the root is the account's only root, the group is the account's only
+   incoming group, every linked source record is in that group and nothing was
+   maintained by hand. Anything else goes to review; no second tree is built. */
+IF OBJECT_ID('tempdb..#Reclassify') IS NOT NULL DROP TABLE #Reclassify;
+SELECT DISTINCT g.GroupKey, g.AccountNumber, r.UPRID,
+    Direction = CASE WHEN g.PathType = N'PROPERTY' THEN 'TO_PROPERTY' ELSE 'TO_CONDO' END,
+    IsSafe = CONVERT(BIT, 0)
+INTO #Reclassify
+FROM #ParentGroup g
+INNER JOIN #Stage s ON s.GroupKey = g.GroupKey AND s.IsValid = 1
+INNER JOIN dbo.EXTERNAL_IDENTIFIER_XREF x ON x.SourceSystem = s.SourceSystem
+    AND x.IdentifierType = N'SOURCE_RECORD_ID' AND x.IdentifierValue = s.SourceRecordID
+INNER JOIN dbo.UPR_CLOSURE cl ON cl.DescendantUPRID = x.UPRID
+INNER JOIN dbo.UPR r ON r.UPRID = cl.AncestorUPRID AND r.ParentUPRID IS NULL
+WHERE (g.PathType = N'PROPERTY' AND g.CondoUnitNullFlag = 1 AND r.EntityTypeID = @EtCondo)
+   OR (g.PathType = N'CONDO' AND r.EntityTypeID = @EtProperty
+       AND EXISTS (SELECT 1 FROM dbo.PROPERTY p WHERE p.UPRID = r.UPRID AND p.CondoUnitNullFlag = 1));
+
+UPDATE c SET IsSafe = 1
+FROM #Reclassify c
+INNER JOIN dbo.UPR u ON u.UPRID = c.UPRID AND u.AccountNumber = c.AccountNumber
+WHERE (SELECT COUNT(*) FROM #Reclassify o WHERE o.UPRID = c.UPRID OR o.GroupKey = c.GroupKey) = 1
+  AND (SELECT COUNT(*) FROM #ParentGroup o WHERE o.AccountNumber = c.AccountNumber) = 1
+  AND (SELECT COUNT(*) FROM dbo.UPR o WHERE o.AccountNumber = c.AccountNumber AND o.ParentUPRID IS NULL) = 1
+  AND NOT EXISTS (SELECT 1 FROM #ProtectedCondoUPR old WHERE old.UPRID = c.UPRID)
+  AND NOT EXISTS (SELECT 1 FROM dbo.PROPERTY p WHERE p.UPRID = c.UPRID AND p.PropertyName IS NOT NULL)
+  AND NOT EXISTS (
+      SELECT 1 FROM dbo.UPR_CLOSURE cl
+      INNER JOIN dbo.EXTERNAL_IDENTIFIER_XREF x ON x.UPRID = cl.DescendantUPRID AND x.IdentifierType = N'SOURCE_RECORD_ID'
+      WHERE cl.AncestorUPRID = c.UPRID
+        AND NOT EXISTS (SELECT 1 FROM #Stage s WHERE s.SourceSystem = x.SourceSystem
+                        AND s.SourceRecordID = x.IdentifierValue AND s.IsValid = 1 AND s.GroupKey = c.GroupKey))
+  /* Any Unit below must be a blank, untouched loader Unit under a Building. */
+  AND NOT EXISTS (
+      SELECT 1 FROM dbo.UPR_CLOSURE cl
+      INNER JOIN dbo.UNIT un ON un.UPRID = cl.DescendantUPRID
+      INNER JOIN dbo.UPR uu ON uu.UPRID = un.UPRID
+      WHERE cl.AncestorUPRID = c.UPRID
+        AND (c.Direction = 'TO_CONDO' OR un.UnitNumber IS NOT NULL OR un.StatusCode <> N'ACTIVE' OR un.UnitTypeCode IS NOT NULL
+          OR un.FloorNumber IS NOT NULL OR un.BedroomCount IS NOT NULL OR un.BathroomCount IS NOT NULL
+          OR un.HasLegalIdentity IS NOT NULL OR un.LastUpdateDate > un.CreationDate
+          OR uu.AccountNumber IS NOT NULL OR uu.StatusCode <> N'ACTIVE'
+          OR EXISTS (SELECT 1 FROM dbo.UPR child WHERE child.ParentUPRID = un.UPRID)
+          OR NOT EXISTS (SELECT 1 FROM dbo.BUILDING b WHERE b.UPRID = uu.ParentUPRID)));
+
+UPDATE u SET EntityTypeID = CASE c.Direction WHEN 'TO_PROPERTY' THEN @EtProperty ELSE @EtCondo END,
+    LastUpdateUserID = @AuditUser, LastUpdateDate = @NowUtc
+OUTPUT N'UPR',inserted.[UPRID],inserted.[UPRID],'UPDATE',
+    CONVERT(NVARCHAR(MAX),N'') + N'UPRID = ' + CASE WHEN deleted.[UPRID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[UPRID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'ParentUPRID = ' + CASE WHEN deleted.[ParentUPRID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[ParentUPRID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'EntityTypeID = ' + CASE WHEN deleted.[EntityTypeID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[EntityTypeID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'AccountNumber = ' + CASE WHEN deleted.[AccountNumber] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[AccountNumber],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'StatusCode = ' + CASE WHEN deleted.[StatusCode] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[StatusCode],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'CreationDate = ' + CASE WHEN deleted.[CreationDate] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[CreationDate],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'DeletedInd = ' + CASE WHEN deleted.[DeletedInd] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[DeletedInd],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'CreationUserID = ' + CASE WHEN deleted.[CreationUserID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[CreationUserID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'LastUpdateUserID = ' + CASE WHEN deleted.[LastUpdateUserID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[LastUpdateUserID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'LastUpdateDate = ' + CASE WHEN deleted.[LastUpdateDate] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[LastUpdateDate],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END,
+    CONVERT(NVARCHAR(MAX),N'') + N'UPRID = ' + CASE WHEN inserted.[UPRID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[UPRID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'ParentUPRID = ' + CASE WHEN inserted.[ParentUPRID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[ParentUPRID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'EntityTypeID = ' + CASE WHEN inserted.[EntityTypeID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[EntityTypeID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'AccountNumber = ' + CASE WHEN inserted.[AccountNumber] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[AccountNumber],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'StatusCode = ' + CASE WHEN inserted.[StatusCode] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[StatusCode],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'CreationDate = ' + CASE WHEN inserted.[CreationDate] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[CreationDate],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'DeletedInd = ' + CASE WHEN inserted.[DeletedInd] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[DeletedInd],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'CreationUserID = ' + CASE WHEN inserted.[CreationUserID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[CreationUserID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'LastUpdateUserID = ' + CASE WHEN inserted.[LastUpdateUserID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[LastUpdateUserID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'LastUpdateDate = ' + CASE WHEN inserted.[LastUpdateDate] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[LastUpdateDate],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END
+INTO #AuditEvents(EntityName,UPRID,EntityRecordID,OperationType,OldValues,NewValue)
+
+FROM dbo.UPR u INNER JOIN #Reclassify c ON c.UPRID = u.UPRID AND c.IsSafe = 1;
+DELETE d
+OUTPUT N'CONDO',deleted.[UPRID],deleted.[CondoID],'DELETE',
+    CONVERT(NVARCHAR(MAX),N'') + N'CondoID = ' + CASE WHEN deleted.[CondoID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[CondoID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'UPRID = ' + CASE WHEN deleted.[UPRID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[UPRID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'OwnerName = ' + CASE WHEN deleted.[OwnerName] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[OwnerName],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'StatusCode = ' + CASE WHEN deleted.[StatusCode] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[StatusCode],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'CreationDate = ' + CASE WHEN deleted.[CreationDate] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[CreationDate],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'DeletedInd = ' + CASE WHEN deleted.[DeletedInd] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[DeletedInd],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'CreationUserID = ' + CASE WHEN deleted.[CreationUserID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[CreationUserID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'LastUpdateUserID = ' + CASE WHEN deleted.[LastUpdateUserID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[LastUpdateUserID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'LastUpdateDate = ' + CASE WHEN deleted.[LastUpdateDate] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[LastUpdateDate],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END,
+    CAST(NULL AS NVARCHAR(MAX))
+INTO #AuditEvents(EntityName,UPRID,EntityRecordID,OperationType,OldValues,NewValue)
+ FROM dbo.CONDO d INNER JOIN #Reclassify c ON c.UPRID = d.UPRID AND c.IsSafe = 1 AND c.Direction = 'TO_PROPERTY';
+DELETE d
+OUTPUT N'PROPERTY',deleted.[UPRID],deleted.[PropertyID],'DELETE',
+    CONVERT(NVARCHAR(MAX),N'') + N'PropertyID = ' + CASE WHEN deleted.[PropertyID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[PropertyID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'UPRID = ' + CASE WHEN deleted.[UPRID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[UPRID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'PropertyTypeID = ' + CASE WHEN deleted.[PropertyTypeID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[PropertyTypeID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'PropertyName = ' + CASE WHEN deleted.[PropertyName] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[PropertyName],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'OwnerName = ' + CASE WHEN deleted.[OwnerName] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[OwnerName],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'Parcel = ' + CASE WHEN deleted.[Parcel] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[Parcel],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'StatusCode = ' + CASE WHEN deleted.[StatusCode] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[StatusCode],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'CondoUnitNullFlag = ' + CASE WHEN deleted.[CondoUnitNullFlag] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[CondoUnitNullFlag],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'CreationDate = ' + CASE WHEN deleted.[CreationDate] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[CreationDate],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'DeletedInd = ' + CASE WHEN deleted.[DeletedInd] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[DeletedInd],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'CreationUserID = ' + CASE WHEN deleted.[CreationUserID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[CreationUserID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'LastUpdateUserID = ' + CASE WHEN deleted.[LastUpdateUserID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[LastUpdateUserID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'LastUpdateDate = ' + CASE WHEN deleted.[LastUpdateDate] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[LastUpdateDate],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END,
+    CAST(NULL AS NVARCHAR(MAX))
+INTO #AuditEvents(EntityName,UPRID,EntityRecordID,OperationType,OldValues,NewValue)
+ FROM dbo.PROPERTY d INNER JOIN #Reclassify c ON c.UPRID = d.UPRID AND c.IsSafe = 1 AND c.Direction = 'TO_CONDO';
+
+INSERT INTO dbo.UPRMATCHREVIEW_Q
+    (UPRID, IncomingSourceSystem, SDAT_NormalizedIncomingAddress, MA_NormalizedIncomingAddress,
+     SDAT_AccountNumber, MA_Account, ReasonForNoMatch, ProcessingTimestamp, ReviewStatus, Decision)
+
+OUTPUT N'UPRMATCHREVIEW_Q',inserted.[UPRID],inserted.[UPRMatchReviewID],'INSERT',
+    CAST(NULL AS NVARCHAR(MAX)),
+    CONVERT(NVARCHAR(MAX),N'') + N'UPRMatchReviewID = ' + CASE WHEN inserted.[UPRMatchReviewID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[UPRMatchReviewID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'UPRID = ' + CASE WHEN inserted.[UPRID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[UPRID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'IncomingSourceSystem = ' + CASE WHEN inserted.[IncomingSourceSystem] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[IncomingSourceSystem],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'SDAT_NormalizedIncomingAddress = ' + CASE WHEN inserted.[SDAT_NormalizedIncomingAddress] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[SDAT_NormalizedIncomingAddress],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'MA_NormalizedIncomingAddress = ' + CASE WHEN inserted.[MA_NormalizedIncomingAddress] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[MA_NormalizedIncomingAddress],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'SDAT_ParcelID = ' + CASE WHEN inserted.[SDAT_ParcelID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[SDAT_ParcelID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'MA_ParcelID = ' + CASE WHEN inserted.[MA_ParcelID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[MA_ParcelID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'SDAT_AccountNumber = ' + CASE WHEN inserted.[SDAT_AccountNumber] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[SDAT_AccountNumber],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'MA_Account = ' + CASE WHEN inserted.[MA_Account] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[MA_Account],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'ReasonForNoMatch = ' + CASE WHEN inserted.[ReasonForNoMatch] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[ReasonForNoMatch],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'ProcessingTimestamp = ' + CASE WHEN inserted.[ProcessingTimestamp] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[ProcessingTimestamp],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'Reviewer = ' + CASE WHEN inserted.[Reviewer] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[Reviewer],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'ReviewStatus = ' + CASE WHEN inserted.[ReviewStatus] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[ReviewStatus],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'Decision = ' + CASE WHEN inserted.[Decision] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[Decision],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END
+INTO #AuditEvents(EntityName,UPRID,EntityRecordID,OperationType,OldValues,NewValue)
+SELECT DISTINCT c.UPRID, N'KDAT', N'', N'', LEFT(c.AccountNumber, 30), NULL, N'AMBIGUOUS_CANDIDATES', @Now, N'PENDING_REVIEW',
+    N'CondoUnit changed the Condo/Property type of a loaded record that cannot be converted safely; review its root, units and source links.'
+FROM #Reclassify c
+WHERE c.IsSafe = 0
+  AND NOT EXISTS (SELECT 1 FROM dbo.UPRMATCHREVIEW_Q q WHERE q.UPRID = c.UPRID
+      AND q.Decision = N'CondoUnit changed the Condo/Property type of a loaded record that cannot be converted safely; review its root, units and source links.');
+SET @ReviewInserted = @ReviewInserted + @@ROWCOUNT;
+UPDATE s SET IsValid = 0, ReviewReason = N'AMBIGUOUS_CANDIDATES', CondoUnitNull = 0,
+    ClassificationReason = N'CondoUnit changed the Condo/Property type of a loaded record; existing records need review first'
+FROM #Stage s INNER JOIN #Reclassify c ON c.GroupKey = s.GroupKey AND c.IsSafe = 0;
+DELETE g FROM #ParentGroup g
+WHERE NOT EXISTS (SELECT 1 FROM #Stage s WHERE s.GroupKey = g.GroupKey AND s.IsValid = 1);
+SET @ValidRows = (SELECT COUNT(*) FROM #Stage WHERE IsValid = 1);
+SET @InvalidRows = (SELECT COUNT(*) FROM #Stage WHERE IsValid = 0);
+DECLARE @CondoToProperty INT = (SELECT COUNT(*) FROM #Reclassify WHERE IsSafe = 1 AND Direction = 'TO_PROPERTY'),
+        @PropertyToCondo INT = (SELECT COUNT(*) FROM #Reclassify WHERE IsSafe = 1 AND Direction = 'TO_CONDO'),
+        @ReclassifyReview INT = (SELECT COUNT(DISTINCT UPRID) FROM #Reclassify WHERE IsSafe = 0);
+/* CONDO_UNIT_RECLASSIFY_END */
+
 /* Skip parents already present (re-run guard): same Account + EntityType for COMPLEX/CONDO;
    PROPERTY: same Account + already linked source XREF for any stage row in group */
 IF OBJECT_ID('tempdb..#ParentSkip') IS NOT NULL DROP TABLE #ParentSkip;
@@ -2618,6 +2820,58 @@ INNER JOIN dbo.UPR anc ON anc.UPRID = cl.AncestorUPRID AND anc.EntityTypeID = g.
 WHERE (g.PathType = N'PROPERTY' OR (g.PathType = N'CONDO' AND g.AccountNumber IS NULL))
   AND NOT EXISTS (SELECT 1 FROM #ParentSkip p WHERE p.GroupKey = g.GroupKey)
 GROUP BY g.GroupKey;
+
+/* LOADED_AS_OTHER_TYPE_BEGIN
+   R16: every source record of this group is already linked below a root of another
+   type (for example MA no longer makes the account a Complex). The skip above looks
+   for the same type only, so each run used to add one more Property root. Keep the
+   loaded records and send the change to review. */
+IF OBJECT_ID('tempdb..#LoadedAsOther') IS NOT NULL DROP TABLE #LoadedAsOther;
+SELECT g.GroupKey, g.AccountNumber, UPRID = MIN(x.UPRID)
+INTO #LoadedAsOther
+FROM #ParentGroup g
+INNER JOIN #Stage s ON s.GroupKey = g.GroupKey AND s.IsValid = 1
+LEFT JOIN dbo.EXTERNAL_IDENTIFIER_XREF x ON x.SourceSystem = s.SourceSystem
+    AND x.IdentifierType = N'SOURCE_RECORD_ID' AND x.IdentifierValue = s.SourceRecordID
+WHERE g.PathType = N'PROPERTY'
+  AND NOT EXISTS (SELECT 1 FROM #ParentSkip p WHERE p.GroupKey = g.GroupKey)
+GROUP BY g.GroupKey, g.AccountNumber
+HAVING COUNT(*) = COUNT(x.UPRID);
+DECLARE @TypeChangeReview INT = (SELECT COUNT(*) FROM #LoadedAsOther);
+INSERT INTO dbo.UPRMATCHREVIEW_Q
+    (UPRID, IncomingSourceSystem, SDAT_NormalizedIncomingAddress, MA_NormalizedIncomingAddress,
+     SDAT_AccountNumber, MA_Account, ReasonForNoMatch, ProcessingTimestamp, ReviewStatus, Decision)
+
+OUTPUT N'UPRMATCHREVIEW_Q',inserted.[UPRID],inserted.[UPRMatchReviewID],'INSERT',
+    CAST(NULL AS NVARCHAR(MAX)),
+    CONVERT(NVARCHAR(MAX),N'') + N'UPRMatchReviewID = ' + CASE WHEN inserted.[UPRMatchReviewID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[UPRMatchReviewID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'UPRID = ' + CASE WHEN inserted.[UPRID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[UPRID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'IncomingSourceSystem = ' + CASE WHEN inserted.[IncomingSourceSystem] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[IncomingSourceSystem],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'SDAT_NormalizedIncomingAddress = ' + CASE WHEN inserted.[SDAT_NormalizedIncomingAddress] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[SDAT_NormalizedIncomingAddress],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'MA_NormalizedIncomingAddress = ' + CASE WHEN inserted.[MA_NormalizedIncomingAddress] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[MA_NormalizedIncomingAddress],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'SDAT_ParcelID = ' + CASE WHEN inserted.[SDAT_ParcelID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[SDAT_ParcelID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'MA_ParcelID = ' + CASE WHEN inserted.[MA_ParcelID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[MA_ParcelID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'SDAT_AccountNumber = ' + CASE WHEN inserted.[SDAT_AccountNumber] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[SDAT_AccountNumber],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'MA_Account = ' + CASE WHEN inserted.[MA_Account] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[MA_Account],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'ReasonForNoMatch = ' + CASE WHEN inserted.[ReasonForNoMatch] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[ReasonForNoMatch],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'ProcessingTimestamp = ' + CASE WHEN inserted.[ProcessingTimestamp] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[ProcessingTimestamp],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'Reviewer = ' + CASE WHEN inserted.[Reviewer] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[Reviewer],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'ReviewStatus = ' + CASE WHEN inserted.[ReviewStatus] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[ReviewStatus],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'Decision = ' + CASE WHEN inserted.[Decision] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[Decision],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END
+INTO #AuditEvents(EntityName,UPRID,EntityRecordID,OperationType,OldValues,NewValue)
+SELECT o.UPRID, N'ADDRESS_MASTER', N'', N'', NULL, LEFT(o.AccountNumber, 30), N'AMBIGUOUS_CANDIDATES', @Now, N'PENDING_REVIEW',
+    N'Source records are already loaded under a different parent type; review before changing the hierarchy.'
+FROM #LoadedAsOther o
+WHERE NOT EXISTS (SELECT 1 FROM dbo.UPRMATCHREVIEW_Q q WHERE q.UPRID = o.UPRID
+    AND q.Decision = N'Source records are already loaded under a different parent type; review before changing the hierarchy.');
+SET @ReviewInserted = @ReviewInserted + @@ROWCOUNT;
+UPDATE s SET IsValid = 0, ReviewReason = N'AMBIGUOUS_CANDIDATES', CondoUnitNull = 0,
+    ClassificationReason = N'Already loaded under a different parent type; existing records need review first'
+FROM #Stage s INNER JOIN #LoadedAsOther o ON o.GroupKey = s.GroupKey;
+DELETE g FROM #ParentGroup g INNER JOIN #LoadedAsOther o ON o.GroupKey = g.GroupKey;
+SET @ValidRows = (SELECT COUNT(*) FROM #Stage WHERE IsValid = 1);
+SET @InvalidRows = (SELECT COUNT(*) FROM #Stage WHERE IsValid = 0);
+/* LOADED_AS_OTHER_TYPE_END */
 
 SET @ComplexGroups  = (SELECT COUNT(*) FROM #ParentGroup WHERE PathType = N'COMPLEX');
 SET @PropertyGroups = (SELECT COUNT(*) FROM #ParentGroup WHERE PathType = N'PROPERTY');
@@ -2723,7 +2977,7 @@ WHERE pm.PathType = N'COMPLEX'
   AND NOT EXISTS (SELECT 1 FROM dbo.COMPLEX c WHERE c.UPRID = pm.UPRID);
 SET @ComplexInserted = @@ROWCOUNT;
 
-INSERT INTO dbo.PROPERTY (UPRID, PropertyTypeID, PropertyName, OwnerName, Parcel, StatusCode,
+INSERT INTO dbo.PROPERTY (UPRID, PropertyTypeID, PropertyName, OwnerName, Parcel, StatusCode, CondoUnitNullFlag,
     CreationDate, DeletedInd, CreationUserID, LastUpdateUserID, LastUpdateDate)
 
 OUTPUT N'PROPERTY',inserted.[UPRID],inserted.[PropertyID],'INSERT',
@@ -2735,6 +2989,7 @@ OUTPUT N'PROPERTY',inserted.[UPRID],inserted.[PropertyID],'INSERT',
         N'OwnerName = ' + CASE WHEN inserted.[OwnerName] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[OwnerName],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
         N'Parcel = ' + CASE WHEN inserted.[Parcel] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[Parcel],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
         N'StatusCode = ' + CASE WHEN inserted.[StatusCode] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[StatusCode],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'CondoUnitNullFlag = ' + CASE WHEN inserted.[CondoUnitNullFlag] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[CondoUnitNullFlag],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
         N'CreationDate = ' + CASE WHEN inserted.[CreationDate] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[CreationDate],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
         N'DeletedInd = ' + CASE WHEN inserted.[DeletedInd] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[DeletedInd],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
         N'CreationUserID = ' + CASE WHEN inserted.[CreationUserID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[CreationUserID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
@@ -2748,12 +3003,55 @@ SELECT
     pm.OwnerName,
     LEFT(pm.ParcelID, 20),
     N'ACTIVE',
+    CONVERT(BIT, g.CondoUnitNullFlag),
     @NowUtc, 0, @AuditUser, @AuditUser, @NowUtc
 FROM #ParentMap pm
+INNER JOIN #ParentGroup g ON g.GroupKey = pm.GroupKey
 LEFT JOIN dbo.REF_PROPERTYTYPE pt ON pt.PropertyTypeCode = ISNULL(pm.PropertyType, N'UNKNWN')
 WHERE pm.PathType = N'PROPERTY'
   AND NOT EXISTS (SELECT 1 FROM dbo.PROPERTY p WHERE p.UPRID = pm.UPRID);
 SET @PropertyInserted = @@ROWCOUNT;
+
+/* R16: keep the flag in step with the incoming records (set, or cleared when MA now
+   has the account). Properties of other accounts are not touched. */
+UPDATE p SET CondoUnitNullFlag = f.Flag, LastUpdateUserID = @AuditUser, LastUpdateDate = @NowUtc
+OUTPUT N'PROPERTY',inserted.[UPRID],inserted.[PropertyID],'UPDATE',
+    CONVERT(NVARCHAR(MAX),N'') + N'PropertyID = ' + CASE WHEN deleted.[PropertyID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[PropertyID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'UPRID = ' + CASE WHEN deleted.[UPRID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[UPRID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'PropertyTypeID = ' + CASE WHEN deleted.[PropertyTypeID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[PropertyTypeID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'PropertyName = ' + CASE WHEN deleted.[PropertyName] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[PropertyName],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'OwnerName = ' + CASE WHEN deleted.[OwnerName] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[OwnerName],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'Parcel = ' + CASE WHEN deleted.[Parcel] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[Parcel],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'StatusCode = ' + CASE WHEN deleted.[StatusCode] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[StatusCode],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'CondoUnitNullFlag = ' + CASE WHEN deleted.[CondoUnitNullFlag] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[CondoUnitNullFlag],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'CreationDate = ' + CASE WHEN deleted.[CreationDate] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[CreationDate],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'DeletedInd = ' + CASE WHEN deleted.[DeletedInd] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[DeletedInd],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'CreationUserID = ' + CASE WHEN deleted.[CreationUserID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[CreationUserID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'LastUpdateUserID = ' + CASE WHEN deleted.[LastUpdateUserID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[LastUpdateUserID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'LastUpdateDate = ' + CASE WHEN deleted.[LastUpdateDate] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[LastUpdateDate],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END,
+    CONVERT(NVARCHAR(MAX),N'') + N'PropertyID = ' + CASE WHEN inserted.[PropertyID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[PropertyID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'UPRID = ' + CASE WHEN inserted.[UPRID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[UPRID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'PropertyTypeID = ' + CASE WHEN inserted.[PropertyTypeID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[PropertyTypeID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'PropertyName = ' + CASE WHEN inserted.[PropertyName] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[PropertyName],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'OwnerName = ' + CASE WHEN inserted.[OwnerName] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[OwnerName],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'Parcel = ' + CASE WHEN inserted.[Parcel] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[Parcel],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'StatusCode = ' + CASE WHEN inserted.[StatusCode] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[StatusCode],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'CondoUnitNullFlag = ' + CASE WHEN inserted.[CondoUnitNullFlag] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[CondoUnitNullFlag],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'CreationDate = ' + CASE WHEN inserted.[CreationDate] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[CreationDate],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'DeletedInd = ' + CASE WHEN inserted.[DeletedInd] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[DeletedInd],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'CreationUserID = ' + CASE WHEN inserted.[CreationUserID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[CreationUserID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'LastUpdateUserID = ' + CASE WHEN inserted.[LastUpdateUserID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[LastUpdateUserID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'LastUpdateDate = ' + CASE WHEN inserted.[LastUpdateDate] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[LastUpdateDate],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END
+INTO #AuditEvents(EntityName,UPRID,EntityRecordID,OperationType,OldValues,NewValue)
+
+FROM dbo.PROPERTY p
+INNER JOIN (
+    SELECT pm.UPRID, Flag = CONVERT(BIT, MAX(g.CondoUnitNullFlag))
+    FROM #ParentMap pm INNER JOIN #ParentGroup g ON g.GroupKey = pm.GroupKey
+    WHERE pm.PathType = N'PROPERTY' GROUP BY pm.UPRID
+) f ON f.UPRID = p.UPRID
+WHERE ISNULL(p.CondoUnitNullFlag, 0) <> f.Flag;
+DECLARE @CondoFlagChanged INT = @@ROWCOUNT;
 
 INSERT INTO dbo.CONDO (UPRID, OwnerName, StatusCode,
     CreationDate, DeletedInd, CreationUserID, LastUpdateUserID, LastUpdateDate)
@@ -2864,6 +3162,21 @@ DELETE r FROM #OverlapRepair r WHERE EXISTS (SELECT 1 FROM #OverlapRepair other
     WHERE other.MAStageKey <> r.MAStageKey
       AND (other.DropUnit IN (r.DropUnit,r.KeepUnit) OR other.KeepUnit IN (r.DropUnit,r.KeepUnit)));
 
+/* R16: a Condo converted to a flagged Property has no blank Unit; its source links
+   move to the Property root, as on a first load. */
+IF OBJECT_ID('tempdb..#BlankUnit') IS NOT NULL DROP TABLE #BlankUnit;
+SELECT KeepUnit = c.UPRID, DropUnit = un.UPRID, BuildingUPRID = b.UPRID, b.BuildingID
+INTO #BlankUnit
+FROM #Reclassify c
+INNER JOIN dbo.UPR_CLOSURE cl ON cl.AncestorUPRID = c.UPRID
+INNER JOIN dbo.UNIT un ON un.UPRID = cl.DescendantUPRID
+INNER JOIN dbo.UPR uu ON uu.UPRID = un.UPRID
+INNER JOIN dbo.BUILDING b ON b.UPRID = uu.ParentUPRID
+WHERE c.IsSafe = 1 AND c.Direction = 'TO_PROPERTY';
+DELETE r FROM #OverlapRepair r WHERE EXISTS (SELECT 1 FROM #BlankUnit n WHERE n.DropUnit IN (r.DropUnit, r.KeepUnit));
+INSERT #OverlapRepair (KeepUnit, DropUnit, KeepBuilding, DropBuilding, KeepBuildingID, DropBuildingID)
+SELECT KeepUnit, DropUnit, BuildingUPRID, BuildingUPRID, BuildingID, BuildingID FROM #BlankUnit;
+
 IF OBJECT_ID('tempdb..#MergeUPR') IS NOT NULL DROP TABLE #MergeUPR;
 CREATE TABLE #MergeUPR (OldUPRID BIGINT NOT NULL PRIMARY KEY, NewUPRID BIGINT NOT NULL);
 INSERT INTO #MergeUPR (OldUPRID, NewUPRID) SELECT DropUnit, KeepUnit FROM #OverlapRepair;
@@ -2872,6 +3185,22 @@ SELECT DISTINCT DropBuilding, KeepBuilding FROM #OverlapRepair WHERE DropBuildin
 
 /* Move links before removing the redundant nodes. Readable old/new audit events
    retain every removed row, including the donor Unit and Building IDs. */
+DELETE x
+OUTPUT N'EXTERNAL_IDENTIFIER_XREF',deleted.[UPRID],deleted.[ExternalIdentifierID],'DELETE',
+    CONVERT(NVARCHAR(MAX),N'') + N'ExternalIdentifierID = ' + CASE WHEN deleted.[ExternalIdentifierID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[ExternalIdentifierID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'UPRID = ' + CASE WHEN deleted.[UPRID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[UPRID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'SourceSystem = ' + CASE WHEN deleted.[SourceSystem] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[SourceSystem],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'IdentifierType = ' + CASE WHEN deleted.[IdentifierType] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[IdentifierType],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'IdentifierValue = ' + CASE WHEN deleted.[IdentifierValue] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[IdentifierValue],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'CreationDate = ' + CASE WHEN deleted.[CreationDate] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[CreationDate],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END,
+    CAST(NULL AS NVARCHAR(MAX))
+INTO #AuditEvents(EntityName,UPRID,EntityRecordID,OperationType,OldValues,NewValue)
+ FROM dbo.EXTERNAL_IDENTIFIER_XREF x JOIN #MergeUPR m ON m.OldUPRID = x.UPRID
+WHERE x.IdentifierType <> N'SOURCE_RECORD_ID' AND EXISTS (
+    SELECT 1 FROM dbo.EXTERNAL_IDENTIFIER_XREF k
+    LEFT JOIN #MergeUPR km ON km.OldUPRID = k.UPRID
+    WHERE k.SourceSystem = x.SourceSystem AND k.IdentifierType = x.IdentifierType AND k.IdentifierValue = x.IdentifierValue
+      AND (k.UPRID = m.NewUPRID OR (km.NewUPRID = m.NewUPRID AND k.ExternalIdentifierID < x.ExternalIdentifierID)));
 UPDATE x SET UPRID = m.NewUPRID
 OUTPUT N'EXTERNAL_IDENTIFIER_XREF',inserted.[UPRID],inserted.[ExternalIdentifierID],'UPDATE',
     CONVERT(NVARCHAR(MAX),N'') + N'ExternalIdentifierID = ' + CASE WHEN deleted.[ExternalIdentifierID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[ExternalIdentifierID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
@@ -3274,6 +3603,17 @@ OUTPUT N'UPR',deleted.[UPRID],deleted.[UPRID],'DELETE',
 INTO #AuditEvents(EntityName,UPRID,EntityRecordID,OperationType,OldValues,NewValue)
  FROM dbo.UPR u JOIN #MergeUPR m ON m.OldUPRID = u.UPRID;
 
+/* R16: the pairs are collected first with hash joins; joined row by row inside the
+   INSERT below, a rerun on a large database did not finish. Same rows. */
+IF OBJECT_ID('tempdb..#OverlapUnsafe') IS NOT NULL DROP TABLE #OverlapUnsafe;
+SELECT p.MAStageKey, p.SDStageKey, SDUPRID = sx.UPRID
+INTO #OverlapUnsafe
+FROM #OverlapPairs p JOIN #Stage ma ON ma.StageKey = p.MAStageKey JOIN #Stage sd ON sd.StageKey = p.SDStageKey
+JOIN dbo.EXTERNAL_IDENTIFIER_XREF mx ON mx.SourceSystem = ma.SourceSystem AND mx.IdentifierType = N'SOURCE_RECORD_ID' AND mx.IdentifierValue = ma.SourceRecordID
+JOIN dbo.EXTERNAL_IDENTIFIER_XREF sx ON sx.SourceSystem = sd.SourceSystem AND sx.IdentifierType = N'SOURCE_RECORD_ID' AND sx.IdentifierValue = sd.SourceRecordID
+WHERE mx.UPRID <> sx.UPRID
+OPTION (HASH JOIN);
+
 /* When a potential old pair cannot be repaired safely, do not silently remap
    its source identifier. Retain both records and show a repeatable review. */
 INSERT INTO dbo.UPRMATCHREVIEW_Q
@@ -3297,13 +3637,11 @@ OUTPUT N'UPRMATCHREVIEW_Q',inserted.[UPRID],inserted.[UPRMatchReviewID],'INSERT'
         N'ReviewStatus = ' + CASE WHEN inserted.[ReviewStatus] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[ReviewStatus],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
         N'Decision = ' + CASE WHEN inserted.[Decision] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[Decision],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END
 INTO #AuditEvents(EntityName,UPRID,EntityRecordID,OperationType,OldValues,NewValue)
-SELECT sx.UPRID, N'KDAT', sd.NormalizedFullAddress, ma.NormalizedFullAddress,
+SELECT o.SDUPRID, N'KDAT', sd.NormalizedFullAddress, ma.NormalizedFullAddress,
     sd.AccountNumber, ma.AccountNumber, N'AMBIGUOUS_CANDIDATES', @Now, N'PENDING_REVIEW',
     N'MA/SDAT blank-unit overlap has existing records that cannot be safely merged; inspect source links and manually maintained values.'
-FROM #OverlapPairs p JOIN #Stage ma ON ma.StageKey = p.MAStageKey JOIN #Stage sd ON sd.StageKey = p.SDStageKey
-JOIN dbo.EXTERNAL_IDENTIFIER_XREF mx ON mx.SourceSystem = ma.SourceSystem AND mx.IdentifierType = N'SOURCE_RECORD_ID' AND mx.IdentifierValue = ma.SourceRecordID
-JOIN dbo.EXTERNAL_IDENTIFIER_XREF sx ON sx.SourceSystem = sd.SourceSystem AND sx.IdentifierType = N'SOURCE_RECORD_ID' AND sx.IdentifierValue = sd.SourceRecordID
-WHERE mx.UPRID <> sx.UPRID AND NOT EXISTS (SELECT 1 FROM dbo.UPRMATCHREVIEW_Q q WHERE q.UPRID = sx.UPRID AND q.Decision LIKE N'MA/SDAT blank-unit overlap%');
+FROM #OverlapUnsafe o JOIN #Stage ma ON ma.StageKey = o.MAStageKey JOIN #Stage sd ON sd.StageKey = o.SDStageKey
+WHERE NOT EXISTS (SELECT 1 FROM dbo.UPRMATCHREVIEW_Q q WHERE q.UPRID = o.SDUPRID AND q.Decision LIKE N'MA/SDAT blank-unit overlap%');
 SET @ReviewInserted += @@ROWCOUNT;
 
 /* Normalize the known BLV alias on source-linked existing addresses too,
@@ -3850,11 +4188,11 @@ IF OBJECT_ID('tempdb..#UnitSrc') IS NOT NULL DROP TABLE #UnitSrc;
             NULLIF(LTRIM(RTRIM(s.UnitNumber)), N'')
         ),
         NeedsUnit = CASE
-            WHEN s.PathType = N'CONDO' THEN 1
+            /* R16: a Condo Unit always has its unit number; no blank Condo Units. */
             WHEN NULLIF(LTRIM(RTRIM(s.CondoUnit)), N'') IS NOT NULL THEN 1
             WHEN NULLIF(LTRIM(RTRIM(s.UnitNumber)), N'') IS NOT NULL THEN 1
             WHEN s.PathType = N'COMPLEX' THEN 1
-            WHEN s.PropertyType IN (N'MULTI', N'APT', N'CONDO') THEN 1
+            WHEN s.PropertyType IN (N'MULTI', N'APT') AND s.PathType <> N'CONDO' THEN 1
             ELSE 0
         END
     FROM #Stage s
@@ -4403,6 +4741,28 @@ WHERE x.TargetUPRID IS NOT NULL
 GROUP BY x.SourceSystem, x.SourceRecordID;
 SET @XrefInserted = @@ROWCOUNT;
 
+/* R16: after TO_CONDO the source record belongs to its new Unit, as on a first load. */
+UPDATE e SET UPRID = xs.TargetUPRID
+OUTPUT N'EXTERNAL_IDENTIFIER_XREF',inserted.[UPRID],inserted.[ExternalIdentifierID],'UPDATE',
+    CONVERT(NVARCHAR(MAX),N'') + N'ExternalIdentifierID = ' + CASE WHEN deleted.[ExternalIdentifierID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[ExternalIdentifierID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'UPRID = ' + CASE WHEN deleted.[UPRID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[UPRID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'SourceSystem = ' + CASE WHEN deleted.[SourceSystem] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[SourceSystem],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'IdentifierType = ' + CASE WHEN deleted.[IdentifierType] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[IdentifierType],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'IdentifierValue = ' + CASE WHEN deleted.[IdentifierValue] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[IdentifierValue],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'CreationDate = ' + CASE WHEN deleted.[CreationDate] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[CreationDate],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END,
+    CONVERT(NVARCHAR(MAX),N'') + N'ExternalIdentifierID = ' + CASE WHEN inserted.[ExternalIdentifierID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[ExternalIdentifierID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'UPRID = ' + CASE WHEN inserted.[UPRID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[UPRID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'SourceSystem = ' + CASE WHEN inserted.[SourceSystem] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[SourceSystem],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'IdentifierType = ' + CASE WHEN inserted.[IdentifierType] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[IdentifierType],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'IdentifierValue = ' + CASE WHEN inserted.[IdentifierValue] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[IdentifierValue],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'CreationDate = ' + CASE WHEN inserted.[CreationDate] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[CreationDate],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END
+INTO #AuditEvents(EntityName,UPRID,EntityRecordID,OperationType,OldValues,NewValue)
+
+FROM dbo.EXTERNAL_IDENTIFIER_XREF e
+INNER JOIN #XrefSrc xs ON xs.SourceSystem = e.SourceSystem AND xs.SourceRecordID = e.IdentifierValue
+    AND e.IdentifierType = N'SOURCE_RECORD_ID' AND xs.TargetUPRID <> e.UPRID
+INNER JOIN #Reclassify c ON c.UPRID = e.UPRID AND c.IsSafe = 1 AND c.Direction = 'TO_CONDO';
+
 /* Also store AccountNumber identifiers on parent when present.
    One Account# can legitimately sit on several parents (client: AccountNumber
    is not unique), so every distinct account-to-parent link is kept. */
@@ -4890,6 +5250,33 @@ PRINT N'================================================================';
 
 /* Results tab: statistical report first. Row-level detail grids can reach
    millions of rows on a full load, so they appear only when requested. */
+/* R16: CondoUnit statistics and Condo entity check. */
+DECLARE @SdatWithUnit INT, @SdatNoUnit INT, @SdatNoUnitReview INT, @SdatNoUnitMA INT, @SdatNoUnitFlagged INT,
+        @FlaggedThisRun INT, @FlaggedInDb INT, @CondoRoots INT, @CondoNoUnit INT, @CondoBlankUnit INT;
+SELECT @SdatWithUnit = SUM(CASE WHEN CondoUnit IS NOT NULL THEN 1 ELSE 0 END),
+    @SdatNoUnit = SUM(CASE WHEN CondoUnit IS NULL THEN 1 ELSE 0 END),
+    @SdatNoUnitReview = SUM(CASE WHEN CondoUnit IS NULL AND IsValid = 0 THEN 1 ELSE 0 END),
+    @SdatNoUnitMA = SUM(CASE WHEN CondoUnit IS NULL AND IsValid = 1 AND CondoUnitNull = 0 THEN 1 ELSE 0 END),
+    @SdatNoUnitFlagged = SUM(CONVERT(INT, CondoUnitNull))
+FROM #Stage WHERE SourceSystem = N'KDAT';
+SELECT @FlaggedThisRun = COUNT(DISTINCT pm.UPRID)
+FROM #ParentMap pm INNER JOIN #ParentGroup g ON g.GroupKey = pm.GroupKey
+WHERE pm.PathType = N'PROPERTY' AND g.CondoUnitNullFlag = 1;
+SELECT @FlaggedInDb = COUNT(*) FROM dbo.PROPERTY WHERE CondoUnitNullFlag = 1;
+IF OBJECT_ID('tempdb..#CondoCheck') IS NOT NULL DROP TABLE #CondoCheck;
+SELECT c.UPRID, u.AccountNumber,
+    NumberedUnits = SUM(CASE WHEN un.UnitNumber IS NOT NULL THEN 1 ELSE 0 END),
+    BlankUnits = SUM(CASE WHEN un.UnitID IS NOT NULL AND un.UnitNumber IS NULL THEN 1 ELSE 0 END)
+INTO #CondoCheck
+FROM dbo.CONDO c
+INNER JOIN dbo.UPR u ON u.UPRID = c.UPRID
+LEFT JOIN dbo.UPR_CLOSURE cl ON cl.AncestorUPRID = c.UPRID
+LEFT JOIN dbo.UNIT un ON un.UPRID = cl.DescendantUPRID
+GROUP BY c.UPRID, u.AccountNumber;
+SELECT @CondoRoots = COUNT(*), @CondoNoUnit = ISNULL(SUM(CASE WHEN NumberedUnits = 0 THEN 1 ELSE 0 END), 0),
+    @CondoBlankUnit = ISNULL(SUM(BlankUnits), 0)
+FROM #CondoCheck;
+
 SELECT [Order], Section, Metric, [Value]
 FROM (VALUES
     ( 1, N'Run',     N'Audit RunID',                     CONVERT(NVARCHAR(36), @AuditRunID)),
@@ -4931,7 +5318,22 @@ FROM (VALUES
     (37, N'C Number', N'SDAT rows at candidate addresses',  CONVERT(NVARCHAR(20),@CNumberSdatMatched)),
     (38, N'C Number', N'SDAT condo rows assigned as Units', CONVERT(NVARCHAR(20),@CNumberSdatAssigned)),
     (39, N'C Number', N'Existing Units given SDAT account', CONVERT(NVARCHAR(20),@UnitAccountsSet)),
-    (40, N'C Number', N'Unit owner contacts linked',        CONVERT(NVARCHAR(20),@UnitOwnerContacts))
+    (40, N'C Number', N'Unit owner contacts linked',        CONVERT(NVARCHAR(20),@UnitOwnerContacts)),
+    (41, N'CondoUnit', N'SDAT rows with a CondoUnit',       CONVERT(NVARCHAR(20),@SdatWithUnit)),
+    (42, N'CondoUnit', N'SDAT rows without a CondoUnit',    CONVERT(NVARCHAR(20),@SdatNoUnit)),
+    (43, N'CondoUnit', N'  of these: rejected to Review_Q', CONVERT(NVARCHAR(20),@SdatNoUnitReview)),
+    (44, N'CondoUnit', N'  of these: account in MA, follow MA (not flagged)', CONVERT(NVARCHAR(20),@SdatNoUnitMA)),
+    (45, N'CondoUnit', N'  of these: SDAT condo records, loaded as flagged Property', CONVERT(NVARCHAR(20),@SdatNoUnitFlagged)),
+    (46, N'CondoUnit', N'Flagged Properties touched by this run', CONVERT(NVARCHAR(20),@FlaggedThisRun)),
+    (47, N'CondoUnit', N'Flagged Properties in database',   CONVERT(NVARCHAR(20),@FlaggedInDb)),
+    (48, N'CondoUnit', N'Flag set or cleared on existing Properties', CONVERT(NVARCHAR(20),@CondoFlagChanged)),
+    (49, N'CondoUnit', N'Existing Condos converted to flagged Property', CONVERT(NVARCHAR(20),@CondoToProperty)),
+    (50, N'CondoUnit', N'Flagged Properties converted to Condo', CONVERT(NVARCHAR(20),@PropertyToCondo)),
+    (51, N'CondoUnit', N'Type changes sent to review',      CONVERT(NVARCHAR(20),@ReclassifyReview)),
+    (55, N'Groups', N'Other parent-type changes sent to review', CONVERT(NVARCHAR(20),@TypeChangeReview)),
+    (52, N'Condo check', N'Condo records in database',      CONVERT(NVARCHAR(20),@CondoRoots)),
+    (53, N'Condo check', N'Condos without a numbered Unit (expected 0)', CONVERT(NVARCHAR(20),@CondoNoUnit)),
+    (54, N'Condo check', N'Condo Units without a unit number (expected 0)', CONVERT(NVARCHAR(20),@CondoBlankUnit))
 ) v([Order], Section, Metric, [Value])
 ORDER BY [Order];
 
@@ -4942,6 +5344,26 @@ SELECT s.SourceSystem, s.PathType,
 FROM #Stage s
 GROUP BY s.SourceSystem, s.PathType, s.IsValid, s.ReviewReason
 ORDER BY s.SourceSystem, Outcome, s.PathType, ReviewReason;
+
+/* R16: statistics of the flagged records (SDAT condo records without CondoUnit). */
+SELECT N'CondoUnitNullFlag = 1' AS RecordKind, v.Breakdown, v.Item, COUNT(*) AS SDATRows
+FROM #Stage s
+CROSS APPLY (VALUES
+    (1, N'ZIP / City', ISNULL(LEFT(s.ZipCode, 5), N'(no ZIP)') + N' ' + ISNULL(s.City, N'(no city)')),
+    (2, N'SDAT DwellingUnits', CASE WHEN s.DwellingUnits IS NULL THEN N'(none)' WHEN s.DwellingUnits <= 0 THEN N'0'
+        WHEN s.DwellingUnits = 1 THEN N'1' ELSE N'2 or more' END),
+    (3, N'Street address in MA', CASE WHEN EXISTS (SELECT 1 FROM #Stage ma WHERE ma.SourceSystem = N'ADDRESS_MASTER'
+            AND ma.IsValid = 1 AND ma.NormalizedStreetAddress = s.NormalizedStreetAddress)
+        THEN N'Yes, under another account' ELSE N'No' END),
+    (4, N'Owner name', CASE WHEN s.OwnerName IS NULL THEN N'Missing' ELSE N'Present' END),
+    (5, N'Parcel', CASE WHEN s.ParcelID IS NULL THEN N'Missing' ELSE N'Present' END)
+) v(Seq, Breakdown, Item)
+WHERE s.CondoUnitNull = 1
+GROUP BY v.Seq, v.Breakdown, v.Item
+ORDER BY v.Seq, SDATRows DESC, v.Item;
+/* Condo records that break the unit-number rule (expected: no rows). */
+SELECT TOP (500) N'Condo without unit number' AS Issue, UPRID, AccountNumber, NumberedUnits, BlankUnits
+FROM #CondoCheck WHERE NumberedUnits = 0 OR BlankUnits > 0 ORDER BY UPRID;
 
 /* R15: how SDAT rows on accounts that MA also has were placed. */
 SELECT N'SDAT row on an MA account' AS RecordKind, s.SdatMatchMethod AS MatchMethod,

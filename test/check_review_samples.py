@@ -69,7 +69,7 @@ def placed(database, ids):
 try:
     db = new_database('ReviewSamples')
     output = load(db)
-    assert 'UPR MAIN LOADER 2026-11-19 R15' in output and 'Record layout check passed.' in output, output[-3000:]
+    assert 'UPR MAIN LOADER 2026-12-01 R16' in output and 'Record layout check passed.' in output, output[-3000:]
     sdat = placed(db, SDAT_IDS)
     assert sdat == {
         '1348': 'Property|Property|00016905|13601 W OLD BALTIMORE RD BOYDS 20841|-',
@@ -78,7 +78,7 @@ try:
         '1426': 'Property|Property|00017886|13123 SUNCREST AVE CLARKSBURG 20871|-',
         '1500': 'Property|Property|00227620|2308 MCAULIFFE DR ROCKVILLE 20851|-',
         '1501': 'Property|Property|00018001|300 THIRD ST BOYDS 20841|-',
-        '1502': 'Unit|Condo|00019999|400 FOURTH ST BOYDS 20841|-'}, sdat
+        '1502': 'Property|Property|00019999|400 FOURTH ST BOYDS 20841|-'}, sdat
     # STREET_SPELLING / ACCOUNT_ONLY rows share the MA Property, not a second root.
     for account in ('00016905', '00016984', '00017580', '00227620'):
         assert sql(db, f"SELECT COUNT(*) FROM dbo.UPR WHERE ParentUPRID IS NULL AND AccountNumber = '{account}';") == '1', account
@@ -113,14 +113,6 @@ try:
         assert re.search(rf'^{metric} +: 0$', rerun, re.M), (metric, rerun[-2000:])
     assert placed(db, SDAT_IDS) == sdat
     print('PASS: review detail lists only invalid rows with source IDs; unchanged rerun writes nothing', flush=True)
-
-    # Pending client decision: SDAT-only rows without CondoUnit as Property.
-    alt = new_database('ReviewSamplesProperty')
-    load(alt, LOADER.replace("DECLARE @SdatOnlyWithoutCondoUnit NVARCHAR(10) = N'CONDO';",
-                             "DECLARE @SdatOnlyWithoutCondoUnit NVARCHAR(10) = N'PROPERTY';"))
-    assert placed(alt, ('1502',))['1502'].split('|')[:2] == ['Property', 'Property'], placed(alt, ('1502',))
-    assert placed(alt, SDAT_IDS[:-1]) == {k: v for k, v in sdat.items() if k != '1502'}
-    print('PASS: @SdatOnlyWithoutCondoUnit = PROPERTY loads SDAT-only rows without CondoUnit as Properties', flush=True)
 finally:
     for database in CREATED:
         sql('master', f"ALTER DATABASE [{database}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "

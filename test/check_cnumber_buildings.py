@@ -263,7 +263,7 @@ try:
     client_layout(db)
     cnumber_fixture(db)
     output = load(db)
-    assert 'UPR MAIN LOADER 2026-11-19 R15' in output and 'Record layout check passed.' in output and 'C Number: groups=' in output, output[-3000:]
+    assert 'UPR MAIN LOADER 2026-12-01 R16' in output and 'Record layout check passed.' in output and 'C Number: groups=' in output, output[-3000:]
     run_id = re.search(r'Audit RunID: ([0-9a-fA-F-]{36})', output)[1]
     audit = sql(db, (ROOT / 'scripts/check_upr_audit_result.sql').read_text().replace(
         'DECLARE @RunID UNIQUEIDENTIFIER=NULL;', f"DECLARE @RunID UNIQUEIDENTIFIER='{run_id}';"))
@@ -290,9 +290,10 @@ try:
 
     for account in ('07000001', '07000002', '07000003', '07000007', '07000010'):
         assert roots(db, account) == [], (account, roots(db, account))
-    for account in ('07000004', '07000005', '07000006', '07000008', '07000009', '07000011'):
+    for account in ('07000005', '07000006', '07000008', '07000009', '07000011'):
         assert roots(db, account) == ['Condo'], (account, roots(db, account))
-    print('PASS: unvalidated, ambiguous, non-unit and non-candidate SDAT rows keep the R10 Condo path', flush=True)
+    assert roots(db, '07000004') == ['Property'], roots(db, '07000004')  # R16: no CondoUnit
+    print('PASS: unvalidated, ambiguous, and non-candidate SDAT units keep the R10 Condo path; no CondoUnit is a Property', flush=True)
 
     assert owners(db, '07000001') == ['OWNER A'] and owners(db, '07000002') == ['OWNER B']
     check(db, "NOT EXISTS (SELECT 1 FROM dbo.UPR r JOIN dbo.UPR_CONTACT uc ON uc.UPRID = r.UPRID "
@@ -416,7 +417,7 @@ try:
     print('PASS: condos loaded before their C Number are reported LOADED_ELSEWHERE, not moved; rerun idempotent', flush=True)
 
     # 3. Differential: no C Numbers in the standard seed -> identical results.
-    a, b = new_database('SeedR10'), new_database('SeedR15')
+    a, b = new_database('SeedR10'), new_database('SeedR16')
     client_layout(a, earlier=True)
     load(a, R10)
     client_layout(b)
@@ -425,9 +426,24 @@ try:
     snap_a = re.sub(r':N/A(?=$| > |\|)', ':-', sql(a, SNAPSHOT.replace('PrimaryInd', 'IsPrimary')), flags=re.M)
     snap_a = '\n'.join(sorted(snap_a.splitlines()))  # mapping N/A changes sort order only
     snap_b = '\n'.join(sorted(sql(b, SNAPSHOT).splitlines()))
+    # R16: the only intended difference - SDAT condo records without CondoUnit are flagged Properties.
+    flagged = sql(b, "SELECT u.AccountNumber FROM dbo.PROPERTY p JOIN dbo.UPR u ON u.UPRID = p.UPRID WHERE p.CondoUnitNullFlag = 1;").split()
+    assert flagged and len(set(flagged)) == len(flagged)
+    for account in flagged:
+        assert roots(a, account) == ['Condo'] and roots(b, account) == ['Property'], account
+        snap_a = '\n'.join(x for x in snap_a.splitlines() if f'|Condo:{account}:' not in x)
+        snap_b = '\n'.join(x for x in snap_b.splitlines() if f'|Property:{account}:' not in x)
+    # R16: a Condo keeps its numbered Units; the extra blank Unit of a building-level row is gone.
+    units = ("SELECT r.AccountNumber + '|' + ISNULL(un.UnitNumber, '-') FROM dbo.UPR r JOIN dbo.CONDO d ON d.UPRID = r.UPRID "
+             "JOIN dbo.UPR_CLOSURE c ON c.AncestorUPRID = r.UPRID JOIN dbo.UNIT un ON un.UPRID = c.DescendantUPRID ORDER BY 1;")
+    ua, ub = ([x for x in sql(d, units).splitlines() if x.split('|')[0] not in flagged] for d in (a, b))
+    blank = {x.split('|')[0] for x in ua if x.split('|')[1] in ('-', 'N/A')}
+    assert [x for x in ua if x.split('|')[1] not in ('-', 'N/A')] == ub, (ua, ub)
+    for account in blank:
+        snap_a, snap_b = ('\n'.join(x for x in snap.splitlines() if f'|Condo:{account}:' not in x) for snap in (snap_a, snap_b))
     assert snap_a == snap_b, '\n'.join(
         line for line in __import__('difflib').unified_diff(snap_a.splitlines(), snap_b.splitlines(), lineterm=''))
-    print(f'PASS: standard hostile seed gives identical R10/R15 results ({len(snap_b.splitlines())} snapshot rows)', flush=True)
+    print(f'PASS: standard hostile seed gives identical R10/R16 results ({len(snap_b.splitlines())} snapshot rows; {len(flagged)} flagged accounts Condo -> Property)', flush=True)
 
     # 4. November 3 (R12) layout: the layout check lists the gaps and changes nothing.
     stale = new_database('R12Layout')

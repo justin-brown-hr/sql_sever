@@ -96,6 +96,7 @@ INSERT @Expected(TableName,ColumnName,Requirement) VALUES
     (N'PROPERTY',N'OwnerName',N'CORE'),
     (N'PROPERTY',N'Parcel',N'CORE'),
     (N'PROPERTY',N'StatusCode',N'CORE'),
+    (N'PROPERTY',N'CondoUnitNullFlag',N'CORE'),
     (N'PROPERTY',N'CreationDate',N'CORE'),
     (N'PROPERTY',N'DeletedInd',N'CORE'),
     (N'PROPERTY',N'CreationUserID',N'CORE'),
