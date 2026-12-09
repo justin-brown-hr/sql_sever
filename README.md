@@ -5,10 +5,14 @@ SQL Server integration that loads **AddressMaster** and **SDAT** into the **hier
 **Model:** `docs/NewUPRTABLEUSED.docx` + `docs/Response.docx` (COMPLEX).  
 **Old flat model** archived under `legacy/` for reference only - do not run it.
 
-Latest delivery: [December 1 R16](CLIENT_MAIN_LOADER_2026-12-01.md) — SDAT condo records without
-CondoUnit are flagged Properties (`PROPERTY.CondoUnitNullFlag`), Condos always have unit numbers,
-statistics (`scripts/report_condo_unit_null_flag.sql`), R15 corrections. Send
-`UPR_Main_Loader_2026-12-01_R16.zip`.
+Latest delivery: [December 3 R17](CLIENT_MAIN_LOADER_2026-12-03.md) — the CondoUnit rule applies to
+SDAT records only: an SDAT row without CondoUnit whose account is not in MA, and not at a C Number
+Building address, is a Property with `PROPERTY.CondoUnitNullFlag = 1`; at a C Number Building it is
+a Unit without unit number; MA records load as in R15 (R16's MA changes withdrawn); an R16-loaded
+database converts in place. Send `UPR_Main_Loader_2026-12-03_R17.zip`.
+Superseded: [December 1 R16](CLIENT_MAIN_LOADER_2026-12-01.md) — flag, statistics
+(`scripts/report_condo_unit_null_flag.sql`), R15 corrections; its rerun table and update-script
+decisions (section 6) still apply.
 Superseded: [November 19 R15](CLIENT_MAIN_LOADER_2026-11-19.md) — record layout of
 11/17/2026 and valid SDAT/MA records no longer sent to Review (`SDAT_MA_MATCH` tiers, MA
 StreetSuffix, source text 'NULL').
@@ -18,8 +22,8 @@ R13 [data structure changes and index review](CLIENT_MAIN_LOADER_2026-11-06.md) 
 the client layout is `ddl/03_new_upr_schema.sql`.
 
 Earlier rules still in force: [R11 C Number Complex / Building / Unit](CLIENT_MAIN_LOADER_2026-11-02.md),
-[R12 layout check](CLIENT_MAIN_LOADER_2026-11-03.md). `UPR_Main_Loader_2026-10-14_R10.zip`
-is kept only as the baseline for `test/check_cnumber_buildings.py`. Audit images and the
+[R12 layout check](CLIENT_MAIN_LOADER_2026-11-03.md). The tests read delivered R15 and R16 from
+git (commits ead1c6c, 850c41f) as baselines; release ZIPs are not kept. Audit images and the
 layout-check lists are regenerated from the DDL with `tools/regen_audit_images.py` and
 `tools/regen_layout_preflight.py`. Earlier guides: git history and `SESSION_HANDOVER.md`.
 
@@ -33,7 +37,8 @@ layout-check lists are regenerated from the DDL with `tools/regen_audit_images.p
 ```
 SQL/
 ├── DELIVERY.md                    # Delivery package overview
-├── CLIENT_MAIN_LOADER_2026-12-01.md # Current client run guide (R16)
+├── CLIENT_MAIN_LOADER_2026-12-03.md # Current client run guide (R17)
+├── CLIENT_MAIN_LOADER_2026-12-01.md # R16 (superseded; section 6 update-script decisions still open)
 ├── CLIENT_MAIN_LOADER_2026-11-19.md # R15 (superseded, corrected)
 ├── CLIENT_MAIN_LOADER_2026-11-11.md # R14 listing speed + search by address
 ├── CLIENT_MAIN_LOADER_2026-11-06.md # R13 data structure changes + index review

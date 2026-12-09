@@ -1,4 +1,46 @@
-# Current — December 1 R16 CondoUnitNullFlag + R15 corrections
+# Current — December 3 R17 CondoUnit rule for SDAT records only (+ C Number address)
+
+R17 was not sent on 12/2; it is re-dated 2026-12-03 (ZIP UPR_Main_Loader_2026-12-03_R17.zip, guide
+CLIENT_MAIN_LOADER_2026-12-03.md; the 12-02 ZIP/guide were removed). Client (12/3): "if the SDAT record
+has similar MA record, script should check if the MA record has a CNUMBER or LUCategory record type,
+which overrides how it's processed." Read as: same account (already MA decides) or validated C Number
+Building street address. Change: #CNumberSdatMatch no longer has outcome NO_CONDO_UNIT, so an SDAT row
+without CondoUnit (account not in MA) at a validated C Number Building is IsAddressMatchedUnit = 1, a
+Unit with UnitNumber NULL and its own account/owner/parcel; CONDO_UNIT_NULL block moved after
+CNUMBER_BUILDINGS_END with IsAddressMatchedUnit = 0; such a row never takes the MA/SDAT blank pair slot
+(BlankSDAT and pair key exclude IsAddressMatchedUnit), and the Step 8 #OverlapPairs repair excludes
+it too (without that, every rerun sent 07000012 to review as an unsafe blank-unit overlap; the repair
+could also have merged the two Units). New metric 45 (metrics now 41-58). Already
+loaded flagged Property at that address = LOADED_ELSEWHERE, not moved (R11 rule). Open: SDAT row at an
+address of a different, non-C-Number MA account: join it (a), take its LUCategory and clear the flag
+(b), or leave as is (today). Fixture: 07000004 (now a Unit), 07000012 at 702 TWIN CT (pair guard).
+Scale numbers below are from the 12-02 build; scale data has no C Number groups.
+
+## December 2 work (R17 core)
+
+Client (12/2): "CondoUnitFlag only affect condo records coming from SDAT only. NOT MA records which
+has LUCategory record types ... does not affect an MA records grouped by CNUMBER". R17 withdraws R16's
+MA changes: (1) the UPDATE that made an MA Condo account without any unit number a PROPERTY is gone;
+(2) NeedsUnit is back to R15 (PathType CONDO always gets a Unit, UnitNumber NULL when blank).
+CONDO_UNIT_NULL: flag only when HasMAAccount = 0. Upgrade of an R16 database: #Reclassify TO_CONDO also
+takes a Property whose PropertyTypeCode = 'CONDO' (only R16 made those); the XREF move after Step 11
+now moves any source link sitting on a Condo root to its Unit (Unit -> Building -> root; only R16
+linked records to a Condo root). Condo check split: SDAT-only Condos (expected 0) vs MA Condos
+(information, #CondoCheck.FromMA = an ADDRESS_MASTER XREF below the root); report section 5 likewise.
+Metrics renumbered 52-57. Baselines: R10/R15 ZIPs were removed from the folder; tests read R15/R16
+via `git show ead1c6c|850c41f:scripts/load_upr_master.sql` (check_cnumber_buildings.git_loader).
+Tests: check_condo_unit_null.py 9 (adds MA-equals-R15 and R16-upgrade), check_cnumber_buildings 12
+(differential now R15 vs R17: only SDAT-only flagged accounts differ), review samples 4, listing 5,
+closure indexes 9. Scale (100k MA / 110k SDAT, one run each): fresh 1,532 s (R16 same session 1,428 s,
+R16 on 12/1 1,540 s), rerun 273 s with 0 writes, report 3 s; R16-loaded copy + R17 272 s (1 UPR row
+added = the blank MA Unit R16 dropped; 0 converted, the scale data has no unit-less MA Condo), second
+run 0 writes. 2,006 flagged, 10,002 Condos. Open with client: R16 guide section 6 decisions; UNKNWN type;
+mixed SDAT account; SDAT-only no-CondoUnit row at a C Number address (answered 12/3: Unit); MA Condo
+rows with blank Unit (information only today).
+
+---
+
+# December 1 R16 CondoUnitNullFlag + R15 corrections (superseded by R17 for MA records)
 
 Client: SDAT condo records with CondoUnit NULL -> PROPERTY with new PROPERTY.CondoUnitNullFlag=1;
 every Condo must have unit numbers; statistics; and an update script (requirements still being

@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""R16 (SQL Server): SDAT condo records without CondoUnit are flagged Properties, every
-Condo has unit numbers, later SDAT/MA changes and an R15-loaded database convert in
-place, and the R15 StreetSuffix regressions stay fixed. CONTAINER defaults to uprtest."""
+"""R16/R17 (SQL Server): SDAT rows without CondoUnit on accounts not in MA are flagged
+Properties; MA records keep their LUCategory placement (R17: exactly as R15, blank MA
+units included); SDAT-only Condos have unit numbers; later SDAT/MA changes and R15- or
+R16-loaded databases convert in place; the R15 StreetSuffix regressions stay fixed.
+2026-12-03: an SDAT row without CondoUnit at a C Number Building address (8008 at 8 RULE CT,
+C000808) is a Unit of that Building, not flagged; loaded earlier, it is not moved.
+CONTAINER defaults to uprtest."""
 import re
 import types
-import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -13,8 +16,7 @@ t = types.ModuleType('t')
 t.__file__ = str(ROOT / 'test/check_cnumber_buildings.py')
 exec(compile(src[:src.index('\ntry:\n    # 1. Fresh')], 'cnb', 'exec'), t.__dict__)
 sql, load = t.sql, t.load
-with zipfile.ZipFile(ROOT / 'UPR_Main_Loader_2026-11-19_R15.zip') as z:
-    R15 = z.read('load_upr_master_2026-11-19_R15.sql').decode('utf-8-sig')
+R15, R16 = t.R15, t.R16
 REPORT = (ROOT / 'scripts/report_condo_unit_null_flag.sql').read_text()
 
 FIXTURE = """
@@ -24,6 +26,7 @@ INSERT dbo.MAIncomingTableX1(MasterAddressID,Account,StreetNumber,StreetSuffix,S
 (800001,'08000005','5',NULL,'RULE','CT',NULL,'TEST CITY','20850','Single Family Detached'),
 (800002,'08000006','6',NULL,'RULE','CT',NULL,'TEST CITY','20850','Condominium'),
 (800003,'08000007','7',NULL,'RULE','CT','71','TEST CITY','20850','Condominium'),
+(800009,'08000009','9',NULL,'RULE','CT',NULL,'TEST CITY','20850','Condominium'),
 (800004,'C000808','8',NULL,'RULE','CT','1','TEST CITY','20850','Multi-Family'),
 (800005,'C000808','18',NULL,'RULE','CT','2','TEST CITY','20850','Multi-Family'),
 (800011,'C000701','500','A','SUFFIX','CT','1','TEST CITY','20850','Multi-Family'),
@@ -73,11 +76,46 @@ def root(db, account):
                f"ON e.EntityTypeID = u.EntityTypeID WHERE u.ParentUPRID IS NULL AND u.AccountNumber = '{account}' ORDER BY u.UPRID;").splitlines()
 
 
+SDAT_ONLY = ("NOT EXISTS (SELECT 1 FROM dbo.UPR_CLOSURE m JOIN dbo.EXTERNAL_IDENTIFIER_XREF x ON x.UPRID = m.DescendantUPRID "
+             "WHERE m.AncestorUPRID = c.UPRID AND x.SourceSystem = 'ADDRESS_MASTER')")
+
+
 def condo_ok(db):
-    return sql(db, "SELECT COUNT(*) FROM dbo.CONDO c WHERE NOT EXISTS (SELECT 1 FROM dbo.UPR_CLOSURE cl JOIN dbo.UNIT un "
-               "ON un.UPRID = cl.DescendantUPRID WHERE cl.AncestorUPRID = c.UPRID AND un.UnitNumber IS NOT NULL); "
+    """SDAT-only Condos: without a numbered Unit, blank Units (both expected 0)."""
+    return sql(db, "SELECT COUNT(*) FROM dbo.CONDO c WHERE " + SDAT_ONLY + " AND NOT EXISTS (SELECT 1 FROM dbo.UPR_CLOSURE cl "
+               "JOIN dbo.UNIT un ON un.UPRID = cl.DescendantUPRID WHERE cl.AncestorUPRID = c.UPRID AND un.UnitNumber IS NOT NULL); "
                "SELECT COUNT(*) FROM dbo.CONDO c JOIN dbo.UPR_CLOSURE cl ON cl.AncestorUPRID = c.UPRID "
-               "JOIN dbo.UNIT un ON un.UPRID = cl.DescendantUPRID WHERE un.UnitNumber IS NULL;").splitlines()
+               "JOIN dbo.UNIT un ON un.UPRID = cl.DescendantUPRID WHERE un.UnitNumber IS NULL AND " + SDAT_ONLY + ";").splitlines()
+
+
+# Every MA record: entity, root type, root account, unit number, address.
+MA_PLACE = """SELECT x.IdentifierValue + '|' + et.Description + '|' + rt.Description + '|' + root.AccountNumber + '|'
+ + ISNULL(un.UnitNumber, '-') + '|' + ISNULL(a.NormalizedAddress, '-')
+FROM dbo.EXTERNAL_IDENTIFIER_XREF x JOIN dbo.UPR u ON u.UPRID = x.UPRID
+JOIN dbo.REF_ENTITYTYPE et ON et.EntityTypeID = u.EntityTypeID
+CROSS APPLY (SELECT TOP 1 r.AccountNumber, r.EntityTypeID FROM dbo.UPR_CLOSURE c JOIN dbo.UPR r ON r.UPRID = c.AncestorUPRID
+  WHERE c.DescendantUPRID = u.UPRID AND r.ParentUPRID IS NULL) root
+JOIN dbo.REF_ENTITYTYPE rt ON rt.EntityTypeID = root.EntityTypeID
+OUTER APPLY (SELECT TOP 1 ad.NormalizedAddress FROM dbo.UPR_CLOSURE c JOIN dbo.UPR_ADDRESS ua ON ua.UPRID = c.AncestorUPRID
+  JOIN dbo.ADDRESS ad ON ad.AddressID = ua.AddressID WHERE c.DescendantUPRID = u.UPRID ORDER BY c.[Level], ua.PrimaryInd DESC) a
+LEFT JOIN dbo.UNIT un ON un.UPRID = u.UPRID
+WHERE x.SourceSystem = 'ADDRESS_MASTER' AND x.IdentifierType = 'SOURCE_RECORD_ID' AND root.AccountNumber NOT IN ({skip})
+ORDER BY x.IdentifierValue;"""
+SUFFIX_FIX = "'C000701','07000101','07000102','00700011'"   # R15 StreetSuffix regressions (C000701 units), fixed in R16
+
+
+SHAPE = """SELECT r.AccountNumber + '|' + e.Description + '|' + CONVERT(VARCHAR(1), ISNULL(p.CondoUnitNullFlag, 0)) + '|' + ISNULL(p.OwnerName, '-') + '|' + ISNULL(p.Parcel, '-')
+ + '|' + CONVERT(VARCHAR(5), (SELECT COUNT(*) FROM dbo.UPR_CLOSURE c WHERE c.AncestorUPRID = r.UPRID))
+ + '|' + CONVERT(VARCHAR(5), (SELECT COUNT(*) FROM dbo.UPR_CLOSURE c JOIN dbo.UNIT u ON u.UPRID = c.DescendantUPRID WHERE c.AncestorUPRID = r.UPRID))
+ + '|' + CONVERT(VARCHAR(5), (SELECT COUNT(*) FROM dbo.UPR_CLOSURE c JOIN dbo.UPR_ADDRESS a ON a.UPRID = c.DescendantUPRID WHERE c.AncestorUPRID = r.UPRID))
+ + '|' + CONVERT(VARCHAR(5), (SELECT COUNT(*) FROM dbo.UPR_CLOSURE c JOIN dbo.UPR_CONTACT a ON a.UPRID = c.DescendantUPRID WHERE c.AncestorUPRID = r.UPRID))
+ + '|' + CONVERT(VARCHAR(5), (SELECT COUNT(*) FROM dbo.UPR_CLOSURE c JOIN dbo.EXTERNAL_IDENTIFIER_XREF a ON a.UPRID = c.DescendantUPRID WHERE c.AncestorUPRID = r.UPRID))
+FROM dbo.UPR r JOIN dbo.REF_ENTITYTYPE e ON e.EntityTypeID = r.EntityTypeID LEFT JOIN dbo.PROPERTY p ON p.UPRID = r.UPRID
+WHERE r.ParentUPRID IS NULL AND r.AccountNumber NOT IN ({skip}) ORDER BY 1;"""
+
+
+def ma_place(db, skip=SUFFIX_FIX):
+    return sql(db, MA_PLACE.format(skip=skip))
 
 
 def build(label):
@@ -87,35 +125,48 @@ def build(label):
     return db
 
 
+# R17: 8006 / 8007 are SDAT rows on MA Condo accounts: they follow MA (Unit, not flagged).
+# 8008 (account not in MA, no CondoUnit) is at C000808's 8 RULE CT Building: its Unit, no number.
 EXPECTED = {
     '8001': 'Unit|Condo|-|101', '8002': 'Property|Property|1|-', '8003': 'Property|Property|1|-',
-    '8005': 'Property|Property|0|-', '8006': 'Property|Property|1|-', '8007': 'Condo|Condo|-|-',
-    '8008': 'Property|Property|1|-', '8011': 'Unit|Complex|-|101', '8012': 'Unit|Complex|-|102',
+    '8005': 'Property|Property|0|-', '8006': 'Unit|Condo|-|-', '8007': 'Unit|Condo|-|-',
+    '8008': 'Unit|Complex|-|-', '8011': 'Unit|Complex|-|101', '8012': 'Unit|Complex|-|102',
     '8021': 'Unit|Property|0|-', '8031': 'Property|Property|0|-', '8041': 'Unit|Condo|-|401', '8042': 'Property|Property|1|-'}
 try:
     db = build('CondoNull')
     out = load(db)
-    assert 'UPR MAIN LOADER 2026-12-01 R16' in out and 'Record layout check passed.' in out
+    assert 'UPR MAIN LOADER 2026-12-03 R17' in out and 'Record layout check passed.' in out
     assert placed(db) == EXPECTED, {k: (v, EXPECTED[k]) for k, v in placed(db).items() if v != EXPECTED[k]}
     assert condo_ok(db) == ['0', '0'], condo_ok(db)
+    # MA Condo accounts stay Condos with or without unit numbers; MA records are never flagged.
+    assert root(db, '08000009')[0].endswith('|Condo') and root(db, '08000006')[0].endswith('|Condo')
+    assert sql(db, "SELECT COUNT(*) FROM dbo.PROPERTY p JOIN dbo.UPR u ON u.UPRID = p.UPRID WHERE p.CondoUnitNullFlag = 1 "
+               "AND EXISTS (SELECT 1 FROM dbo.MAIncomingTableX1 m WHERE m.Account = u.AccountNumber);") == '0'
     row = sql(db, "SELECT p.OwnerName, p.Parcel, pt.PropertyTypeCode, a.NormalizedAddress, (SELECT COUNT(*) FROM dbo.UPR b WHERE b.ParentUPRID = u.UPRID), "
               "(SELECT COUNT(*) FROM dbo.UPR_CLOSURE c JOIN dbo.UNIT n ON n.UPRID = c.DescendantUPRID WHERE c.AncestorUPRID = u.UPRID) "
               "FROM dbo.UPR u JOIN dbo.PROPERTY p ON p.UPRID = u.UPRID JOIN dbo.REF_PROPERTYTYPE pt ON pt.PropertyTypeID = p.PropertyTypeID "
               "JOIN dbo.UPR_ADDRESS ua ON ua.UPRID = u.UPRID AND ua.PrimaryInd = 1 JOIN dbo.ADDRESS a ON a.AddressID = ua.AddressID WHERE u.AccountNumber = '08000002';")
     assert row == 'OWNER 2|P2|UNKNWN|2 RULE CT TEST CITY 20850|1|0', row
-    print('PASS: SDAT condo records without CondoUnit are flagged Properties (Property -> Building); Condos all have unit numbers', flush=True)
+    print('PASS: SDAT-only rows without CondoUnit are flagged Properties (Property -> Building); SDAT-only Condos have unit numbers; '
+          'MA Condo accounts stay Condos', flush=True)
 
     flagged = int(sql(db, 'SELECT COUNT(*) FROM dbo.PROPERTY WHERE CondoUnitNullFlag = 1;'))
     assert sql(db, 'SELECT COUNT(*) FROM dbo.PROPERTY WHERE CondoUnitNullFlag IS NULL;') == '0'
     total, with_unit = (int(x) for x in sql(db, "SELECT COUNT(*) FROM dbo.SDATIncomingTableX1; SELECT COUNT(*) FROM dbo.SDATIncomingTableX1 "
                         "WHERE NULLIF(NULLIF(LTRIM(RTRIM(CondoUnit)), ''), 'NULL') IS NOT NULL;").splitlines())
     none = metric(out, 'SDAT rows without a CondoUnit')
-    parts = [metric(out, 'of these: ' + x) for x in ('rejected to Review_Q', 'account in MA, follow MA (not flagged)', 'SDAT condo records, loaded as flagged Property')]
+    parts = [metric(out, 'of these: ' + x) for x in ('rejected to Review_Q', 'account in MA, follow MA (not flagged)',
+                                                   'account not in MA, at a C Number Building address: Unit, not flagged', 'account not in MA, loaded as flagged Property')]
     assert metric(out, 'SDAT rows with a CondoUnit') == with_unit and with_unit + none == total and sum(parts) == none, (total, with_unit, none, parts)
     assert metric(out, 'Flagged Properties in database') == metric(out, 'Flagged Properties touched by this run') == flagged
-    assert metric(out, 'Condos without a numbered Unit (expected 0)') == metric(out, 'Condo Units without a unit number (expected 0)') == 0
+    assert metric(out, 'SDAT-only Condos without a numbered Unit (expected 0)') == 0
+    assert metric(out, 'SDAT-only Condo Units without a unit number (expected 0)') == 0
+    assert metric(out, 'MA Condos without a numbered Unit (MA LUCategory; information)') == 2       # 08000006, 08000009
+    # 08000006 (MA+SDAT pair), 08000007 (SDAT row), 08000009 (MA row), 00031023 (standard seed)
+    assert metric(out, 'MA Condo Units without a unit number (blank in MA/SDAT; information)') == 4
     zips = sum(int(x) for x in re.findall(r'^CondoUnitNullFlag = 1\|ZIP / City\|[^|]*\|(\d+)$', out, re.M))
-    assert zips == parts[2], (zips, parts)
+    assert zips == parts[-1], (zips, parts)
+    assert metric(out, 'of these: account not in MA, at a C Number Building address: Unit, not flagged') == 1
     report = sql(db, REPORT)
     assert re.search(rf'^1\. Totals\|\d+\|{flagged}\|', report, re.M), report[:500]
     assert sum(int(x) for x in re.findall(r'^2\. By ZIP / City\|.*\|(\d+)$', report, re.M)) == flagged
@@ -137,7 +188,7 @@ VALUES (800041,'08000003','3','RULE','CT','TEST CITY','20851','Single Family Det
     assert now == {'8001': 'Unit|Condo|-|101', '8002': 'Unit|Condo|-|2A', '8003': 'Property|Property|0|-'}, now
     assert root(db, '08000002') == [before['08000002'][0].replace('Property', 'Condo')], root(db, '08000002')
     assert root(db, '08000003') == before['08000003'] and root(db, '08000001') == before['08000001']
-    assert metric(out, 'Flagged Properties converted to Condo') == 1 and metric(out, 'Type changes sent to review') == 1
+    assert metric(out, 'Properties converted to Condo (flagged, or R16 MA Condo)') == 1 and metric(out, 'Type changes sent to review') == 1
     assert sql(db, "SELECT COUNT(*) FROM dbo.PROPERTY p JOIN dbo.UPR u ON u.UPRID = p.UPRID WHERE u.AccountNumber = '08000002'; "
                "SELECT COUNT(*) FROM dbo.UPRMATCHREVIEW_Q WHERE SDAT_AccountNumber = '08000001' AND Decision LIKE 'CondoUnit changed%';").splitlines() == ['0', '1']
     assert condo_ok(db) == ['0', '0']
@@ -149,35 +200,61 @@ VALUES (800041,'08000003','3','RULE','CT','TEST CITY','20851','Single Family Det
     assert len(root(db, '08000002')) == 1
     print('PASS: later CondoUnit / MA changes convert in place with the same UPRID, unsafe ones go to review, no second root', flush=True)
 
-    # A database R15 already loaded, upgraded by R16, must equal a fresh R16 load.
+    # R17: MA records are placed exactly as R15 placed them (the R15 StreetSuffix regressions aside).
     up, fresh = build('CondoNullUp'), build('CondoNullFresh')
     load(up, R15)
-    # R15 regressions (suffix) need fresh trees; compare the CondoUnit rule on the other accounts.
+    load(fresh)
+    a, b = ma_place(up), ma_place(fresh)
+    assert a and a == b, '\n'.join(__import__('difflib').unified_diff(a.splitlines(), b.splitlines(), lineterm=''))
+    print(f'PASS: every MA record is placed exactly as R15 placed it ({len(b.splitlines())} MA records); '
+          f'the CondoUnit rule touches SDAT records only', flush=True)
+
+    # A database R15 already loaded, upgraded by R17, must equal a fresh R17 load.
     old_roots = {a: root(up, a) for a in ('08000002', '08000003', '08000008')}
     out = load(up)
-    load(fresh)
     assert metric(out, 'Existing Condos converted to flagged Property') >= 3
     for account, was in old_roots.items():
         assert root(up, account) == [was[0].replace('Condo', 'Property')], (account, was, root(up, account))
     keep = [i for i in IDS if i not in (8011, 8012, 8021, 8031, 8041, 8042)]
-    # Loaded before the column existed: ordinary Properties keep flag NULL. A blank Unit R15
-    # put under an MA Condo that has numbered Units is not deleted, but the check lists it.
-    expected = {str(i): EXPECTED[str(i)] for i in keep} | {'8005': 'Property|Property|-|-', '8007': 'Unit|Condo|-|-'}
+    # Loaded before the column existed: ordinary Properties keep flag NULL.
+    # 8008 was an R15 Condo: loaded before, so not moved to C000808 (LOADED_ELSEWHERE, as in R11).
+    expected = {str(i): EXPECTED[str(i)] for i in keep} | {'8005': 'Property|Property|-|-', '8008': 'Property|Property|1|-'}
     assert placed(up, keep) == expected, placed(up, keep)
-    assert metric(out, 'Condo Units without a unit number (expected 0)') >= 1 and 'Condo without unit number|' in out
-    shape = """SELECT r.AccountNumber + '|' + e.Description + '|' + CONVERT(VARCHAR(1), ISNULL(p.CondoUnitNullFlag, 0)) + '|' + ISNULL(p.OwnerName, '-') + '|' + ISNULL(p.Parcel, '-')
- + '|' + CONVERT(VARCHAR(5), (SELECT COUNT(*) FROM dbo.UPR_CLOSURE c WHERE c.AncestorUPRID = r.UPRID))
- + '|' + CONVERT(VARCHAR(5), (SELECT COUNT(*) FROM dbo.UPR_CLOSURE c JOIN dbo.UPR_ADDRESS a ON a.UPRID = c.DescendantUPRID WHERE c.AncestorUPRID = r.UPRID))
- + '|' + CONVERT(VARCHAR(5), (SELECT COUNT(*) FROM dbo.UPR_CLOSURE c JOIN dbo.UPR_CONTACT a ON a.UPRID = c.DescendantUPRID WHERE c.AncestorUPRID = r.UPRID))
- + '|' + CONVERT(VARCHAR(5), (SELECT COUNT(*) FROM dbo.UPR_CLOSURE c JOIN dbo.EXTERNAL_IDENTIFIER_XREF a ON a.UPRID = c.DescendantUPRID WHERE c.AncestorUPRID = r.UPRID))
-FROM dbo.UPR r JOIN dbo.REF_ENTITYTYPE e ON e.EntityTypeID = r.EntityTypeID LEFT JOIN dbo.PROPERTY p ON p.UPRID = r.UPRID
-WHERE r.ParentUPRID IS NULL AND EXISTS (SELECT 1 FROM dbo.SDATIncomingTableX1 s WHERE dbo.fn_UPR_NormalizeSDATAccount(s.AccountNumber) = r.AccountNumber
-  AND NULLIF(NULLIF(s.CondoUnit, ''), 'NULL') IS NULL) AND r.AccountNumber NOT IN ('08000004', '08000007', '00700011', '00700021') ORDER BY 1;"""
-    a, b = sql(up, shape), sql(fresh, shape)
+    assert metric(out, 'MA Condo Units without a unit number (blank in MA/SDAT; information)') == 4
+    assert 'MA Condo, unit number blank in MA/SDAT|' in out
+    # Only the account sent to review (with and without CondoUnit) keeps R15's blank SDAT Unit, and the check lists it.
+    assert re.findall(r'^SDAT-only Condo without unit number\|\d+\|(\w+)\|', out, re.M) == ['08000004'], out[-3000:]
+    assert metric(out, 'Type changes sent to review') == 1
+    # 08000004 (one SDAT row with, one without CondoUnit) goes to review; 00700021 / suffix accounts differ by R15's regressions.
+    assert '|LOADED_ELSEWHERE|' in out
+    skip = "'08000004','00700021','08000008','C000808'," + SUFFIX_FIX
+    a, b = sql(up, SHAPE.format(skip=skip)), sql(fresh, SHAPE.format(skip=skip))
     assert a == b, '\n'.join(__import__('difflib').unified_diff(a.splitlines(), b.splitlines(), lineterm=''))
     again = load(up)
     assert re.search(r'^Row audit entries written +: 0$', again, re.M), again[-1500:]
     print(f'PASS: an R15-loaded database converts in place to the same result as a fresh load ({len(b.splitlines())} roots compared); rerun idempotent', flush=True)
+
+    # A database R16 already loaded: R16 made MA Condo accounts without unit numbers Properties
+    # (flagged when an SDAT row joined). R17 turns them back into Condos in place, same UPRID.
+    up16 = build('CondoNullUp16')
+    load(up16, R16)
+    r16 = {a: root(up16, a) for a in ('08000006', '08000009')}
+    assert all(len(v) == 1 and v[0].endswith('|Property') for v in r16.values()), r16
+    out = load(up16)
+    assert metric(out, 'Properties converted to Condo (flagged, or R16 MA Condo)') == 2, out[-3000:]
+    for account, was in r16.items():
+        assert root(up16, account) == [was[0].replace('Property', 'Condo')], (account, was, root(up16, account))
+    # 8008: R16's flagged Property stays (loaded before; not moved to C000808, LOADED_ELSEWHERE).
+    expected16 = EXPECTED | {'8008': 'Property|Property|1|-'}
+    assert placed(up16) == expected16, {k: (v, expected16[k]) for k, v in placed(up16).items() if v != expected16[k]}
+    assert '|LOADED_ELSEWHERE|' in out
+    a, b = sql(up16, SHAPE.format(skip="'08000008','C000808'")), sql(fresh, SHAPE.format(skip="'08000008','C000808'"))
+    assert a == b, '\n'.join(__import__('difflib').unified_diff(a.splitlines(), b.splitlines(), lineterm=''))
+    assert ma_place(up16, "''") == ma_place(fresh, "''")
+    again = load(up16)
+    assert re.search(r'^Row audit entries written +: 0$', again, re.M), again[-1500:]
+    print(f'PASS: an R16-loaded database converts in place to the same result as a fresh R17 load '
+          f'({len(b.splitlines())} roots compared; the C Number row loaded earlier stays); rerun idempotent', flush=True)
 
     # MA change Complex -> single address: one review entry, never a duplicate root per run.
     sql(fresh, "DELETE dbo.MAIncomingTableX1 WHERE Account = '00272531' AND StreetNumber <> '100';")

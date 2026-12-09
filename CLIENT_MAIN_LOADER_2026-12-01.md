@@ -1,3 +1,17 @@
+> **Superseded by R17 (December 3, 2026,
+> [CLIENT_MAIN_LOADER_2026-12-03.md](CLIENT_MAIN_LOADER_2026-12-03.md)).** The client
+> confirmed that the CondoUnit rule applies to SDAT records only. Three statements below
+> no longer hold:
+> - Section 1, third table row: an MA Condo account without unit numbers stays a
+>   **Condo**; it is not made a Property and not flagged.
+> - Section 2: under an **MA** Condo, a row without a unit number gets a Unit with
+>   UnitNumber NULL, as before R16. "No blank Units" holds for Condos from SDAT alone.
+> - Section 1, second table row: at a C Number Building's street address, an SDAT row
+>   without CondoUnit is a Unit of that Building with no unit number, not flagged.
+>
+> Sections 5 and 6 (corrections to R15, rerun table and update-script decisions) still
+> apply.
+
 # December 1 R16 — CondoUnitNullFlag, Condo unit numbers, statistics
 
 Send **UPR_Main_Loader_2026-12-01_R16.zip**. R16 replaces R15; please do not use R15

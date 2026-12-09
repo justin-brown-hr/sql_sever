@@ -6,24 +6,37 @@ in disposable databases in the existing test container (CONTAINER=uprtest):
   1. C Number fixture on a fresh client-layout database: hierarchy, record
      metadata, no N/A unit numbers, client closure indexes reused, unchanged
      rerun, earlier N/A values cleared, client read scripts.
-  2. SDAT condos loaded before their C Number arrived: LOADED_ELSEWHERE, not moved.
-  3. Differential: the standard hostile seed (no C Numbers) loaded by delivered R10
-     on its layout and by the current loader on the client layout must produce the
-     same hierarchy (R10's N/A placeholder counted as NULL).
+     An SDAT row without CondoUnit at a C Number Building address is a Unit without
+     unit number and is not flagged (client, 2026-12-03: the similar MA record's C
+     Number grouping decides).
+  2. SDAT condos loaded before their C Number arrived: LOADED_ELSEWHERE, not moved
+     (a flagged Property stays one).
+  3. Differential: the standard hostile seed (no C Numbers) loaded by delivered R15
+     and by the current loader must produce the same hierarchy, except SDAT-only
+     accounts without CondoUnit (flagged Properties since R16). R15 is read from git
+     (commit ead1c6c = UPR_Main_Loader_2026-11-19_R15.zip); on this seed it gave the
+     same results as delivered R10, whose ZIP was the baseline until it was removed.
   4. The loader on the November 3 (R12) layout stops in the layout check.
 """
 import os
 import re
 import subprocess
 import uuid
-import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CONTAINER = os.environ.get('CONTAINER', 'uprtest')
 LOADER = Path(os.environ.get('UPR_LOADER', ROOT / 'scripts/load_upr_master.sql')).read_text()
-with zipfile.ZipFile(ROOT / 'UPR_Main_Loader_2026-10-14_R10.zip') as z:
-    R10 = z.read('load_upr_master_2026-10-14_R10.sql').decode('utf-8-sig')
+
+
+def git_loader(commit):
+    """A delivered loader as committed (the release ZIPs are not kept in the folder)."""
+    return subprocess.run(['git', '-C', str(ROOT), 'show', f'{commit}:scripts/load_upr_master.sql'],
+                          check=True, capture_output=True, text=True).stdout
+
+
+R15 = git_loader('ead1c6c')   # delivered 2026-11-19 R15
+R16 = git_loader('850c41f')   # delivered 2026-12-01 R16
 CREATED = []
 
 
@@ -189,7 +202,9 @@ VALUES
  (9608,'07000008','700','TWIN','CT','TEST CITY','MD','20850',NULL,'OWNER H','5'),
  (9609,'07000009','900','ZIP','RD','TEST CITY','MD','20910',NULL,'OWNER I','X'),
  (9610,'07000010','1000','SOLO','LN','TEST CITY','MD','20850',NULL,'OWNER S','A'),
- (9611,'07000011','1100','OFFICE','PL','TEST CITY','MD','20850',NULL,'OWNER O','1');
+ (9611,'07000011','1100','OFFICE','PL','TEST CITY','MD','20850',NULL,'OWNER O','1'),
+ /* No CondoUnit at a validated Building whose only MA row has no unit number either */
+ (9612,'07000012','702','TWIN','CT','TEST CITY','MD','20850','P-L','OWNER L',NULL);
 """)
 
 
@@ -263,18 +278,22 @@ try:
     client_layout(db)
     cnumber_fixture(db)
     output = load(db)
-    assert 'UPR MAIN LOADER 2026-12-01 R16' in output and 'Record layout check passed.' in output and 'C Number: groups=' in output, output[-3000:]
+    assert 'UPR MAIN LOADER 2026-12-03 R17' in output and 'Record layout check passed.' in output and 'C Number: groups=' in output, output[-3000:]
     run_id = re.search(r'Audit RunID: ([0-9a-fA-F-]{36})', output)[1]
     audit = sql(db, (ROOT / 'scripts/check_upr_audit_result.sql').read_text().replace(
         'DECLARE @RunID UNIQUEIDENTIFIER=NULL;', f"DECLARE @RunID UNIQUEIDENTIFIER='{run_id}';"))
     assert 'PASS' in audit and 'FAIL:' not in audit, audit
-    for outcome in ('SHARED_WITH_OTHER_ACCOUNT', 'ZIP_CONFLICT', 'VALIDATED', 'NO_CONDO_UNIT',
+    for outcome in ('SHARED_WITH_OTHER_ACCOUNT', 'ZIP_CONFLICT', 'VALIDATED',
                     'AMBIGUOUS_BUILDING', 'BUILDING_NOT_VALIDATED'):
         assert f'|{outcome}|' in output, outcome
+    assert '|NO_CONDO_UNIT|' not in output
+    assert re.search(r'^\d+\|CondoUnit\|\s*of these: account not in MA, at a C Number Building address: Unit, not flagged\|2$',
+                     output, re.M), output[-4000:]
 
     assert roots(db, 'C000901') == ['Complex'], roots(db, 'C000901')
     units = sql(db, unit_under('C000901') + ' ORDER BY a.NormalizedAddress, un.UnitNumber;').splitlines()
     assert units == [
+        'NULL|07000004|2310 COLSTON DR SILVER SPRING 20910',
         '101|07000001|2310 COLSTON DR SILVER SPRING 20910',
         '102|NULL|2310 COLSTON DR SILVER SPRING 20910',
         '103|NULL|2310 COLSTON DR SILVER SPRING 20910',
@@ -288,12 +307,28 @@ try:
                "WHERE a.NormalizedAddress = '2310 COLSTON DR SILVER SPRING 20910';") == '2310|SILVER SPRING|20910'
     print('PASS: leading zero, City variant and non-breaking space normalized; MA address kept', flush=True)
 
-    for account in ('07000001', '07000002', '07000003', '07000007', '07000010'):
+    for account in ('07000001', '07000002', '07000003', '07000004', '07000007', '07000010'):
         assert roots(db, account) == [], (account, roots(db, account))
     for account in ('07000005', '07000006', '07000008', '07000009', '07000011'):
         assert roots(db, account) == ['Condo'], (account, roots(db, account))
-    assert roots(db, '07000004') == ['Property'], roots(db, '07000004')  # R16: no CondoUnit
-    print('PASS: unvalidated, ambiguous, and non-candidate SDAT units keep the R10 Condo path; no CondoUnit is a Property', flush=True)
+    # SDAT account not in MA, no CondoUnit, at a validated C Number Building address: the C
+    # Number grouping decides (client 2026-12-03). A Unit without unit number carrying its own
+    # SDAT account, owner and parcel; never flagged; not paired with the MA blank rows.
+    assert owners(db, '07000004') == ['OWNER D'], owners(db, '07000004')
+    check(db, "EXISTS (SELECT 1 FROM dbo.EXTERNAL_IDENTIFIER_XREF x JOIN dbo.UPR u ON u.UPRID = x.UPRID "
+          "JOIN dbo.UNIT un ON un.UPRID = u.UPRID WHERE u.AccountNumber = '07000004' AND un.UnitNumber IS NULL "
+          "AND x.IdentifierType = 'PARCEL_ID' AND x.IdentifierValue = 'P-D') "
+          "AND (SELECT COUNT(*) FROM dbo.EXTERNAL_IDENTIFIER_XREF x JOIN dbo.UPR u ON u.UPRID = x.UPRID "
+          "WHERE u.AccountNumber = '07000004' AND x.IdentifierType = 'SOURCE_RECORD_ID') = 1",
+          'No-CondoUnit Unit lost its parcel or shares its Unit with another source record.')
+    # 702 TWIN CT: one blank MA row, no numbered Unit. The SDAT row of another account must not
+    # take the MA row's blank Unit (the MA/SDAT blank pair is for rows of one account).
+    assert roots(db, '07000012') == [], roots(db, '07000012')
+    twin = sorted(sql(db, unit_under('C000903') + " WHERE a.NormalizedAddress LIKE '702 TWIN%';").splitlines())
+    assert twin == ['NULL|07000012|702 TWIN CT TEST CITY 20850', 'NULL|NULL|702 TWIN CT TEST CITY 20850'], twin
+    assert owners(db, '07000012') == ['OWNER L'], owners(db, '07000012')
+    print('PASS: unvalidated, ambiguous, and non-candidate SDAT units keep the R10 Condo path; '
+          'no CondoUnit at a C Number Building is its Unit without number, not flagged', flush=True)
 
     assert owners(db, '07000001') == ['OWNER A'] and owners(db, '07000002') == ['OWNER B']
     check(db, "NOT EXISTS (SELECT 1 FROM dbo.UPR r JOIN dbo.UPR_CONTACT uc ON uc.UPRID = r.UPRID "
@@ -397,7 +432,7 @@ try:
     sql(up, "SELECT * INTO dbo.HeldMA FROM dbo.MAIncomingTableX1 WHERE Account = 'C000901'; "
             "DELETE FROM dbo.MAIncomingTableX1 WHERE Account = 'C000901';")
     load(up)
-    assert roots(up, '07000001') == ['Condo']
+    assert roots(up, '07000001') == ['Condo'] and roots(up, '07000004') == ['Property']
     unit_9601 = sql(up, "SELECT UPRID FROM dbo.EXTERNAL_IDENTIFIER_XREF WHERE SourceSystem = 'KDAT' "
                     "AND IdentifierType = 'SOURCE_RECORD_ID' AND IdentifierValue = '9601';")
     # The load may add MAIncomingTableX1.StreetSuffix (R15), so name the held columns.
@@ -409,6 +444,9 @@ try:
     output = load(up)
     assert '|LOADED_ELSEWHERE|' in output
     assert roots(up, '07000001') == ['Condo'] and roots(up, 'C000901') == ['Complex']
+    # Flagged before the C Number arrived: stays the same flagged Property (not moved).
+    assert roots(up, '07000004') == ['Property'] and sql(up, "SELECT p.CondoUnitNullFlag FROM dbo.PROPERTY p "
+        "JOIN dbo.UPR u ON u.UPRID = p.UPRID WHERE u.AccountNumber = '07000004';") == '1'
     assert sql(up, "SELECT UPRID FROM dbo.EXTERNAL_IDENTIFIER_XREF WHERE SourceSystem = 'KDAT' "
                "AND IdentifierType = 'SOURCE_RECORD_ID' AND IdentifierValue = '9601';") == unit_9601
     later = sql(up, SNAPSHOT)
@@ -417,33 +455,28 @@ try:
     print('PASS: condos loaded before their C Number are reported LOADED_ELSEWHERE, not moved; rerun idempotent', flush=True)
 
     # 3. Differential: no C Numbers in the standard seed -> identical results.
-    a, b = new_database('SeedR10'), new_database('SeedR16')
-    client_layout(a, earlier=True)
-    load(a, R10)
+    a, b = new_database('SeedR15'), new_database('SeedR17')
+    client_layout(a)
+    load(a, R15)
     client_layout(b)
     load(b)
-    # R10 wrote an N/A placeholder for blank MA units; the client layout stores NULL.
-    snap_a = re.sub(r':N/A(?=$| > |\|)', ':-', sql(a, SNAPSHOT.replace('PrimaryInd', 'IsPrimary')), flags=re.M)
-    snap_a = '\n'.join(sorted(snap_a.splitlines()))  # mapping N/A changes sort order only
+    snap_a = '\n'.join(sorted(sql(a, SNAPSHOT).splitlines()))
     snap_b = '\n'.join(sorted(sql(b, SNAPSHOT).splitlines()))
-    # R16: the only intended difference - SDAT condo records without CondoUnit are flagged Properties.
+    # The only intended difference: SDAT-only accounts without CondoUnit are flagged Properties.
+    # R17: no MA record is affected - every flagged account is absent from MA.
     flagged = sql(b, "SELECT u.AccountNumber FROM dbo.PROPERTY p JOIN dbo.UPR u ON u.UPRID = p.UPRID WHERE p.CondoUnitNullFlag = 1;").split()
     assert flagged and len(set(flagged)) == len(flagged)
+    in_ma = sql(b, "SELECT COUNT(*) FROM dbo.PROPERTY p JOIN dbo.UPR u ON u.UPRID = p.UPRID WHERE p.CondoUnitNullFlag = 1 "
+                "AND EXISTS (SELECT 1 FROM dbo.MAIncomingTableX1 m WHERE dbo.fn_UPR_NormalizeSDATAccount(m.Account) = u.AccountNumber);")
+    assert in_ma == '0', in_ma
     for account in flagged:
         assert roots(a, account) == ['Condo'] and roots(b, account) == ['Property'], account
         snap_a = '\n'.join(x for x in snap_a.splitlines() if f'|Condo:{account}:' not in x)
         snap_b = '\n'.join(x for x in snap_b.splitlines() if f'|Property:{account}:' not in x)
-    # R16: a Condo keeps its numbered Units; the extra blank Unit of a building-level row is gone.
-    units = ("SELECT r.AccountNumber + '|' + ISNULL(un.UnitNumber, '-') FROM dbo.UPR r JOIN dbo.CONDO d ON d.UPRID = r.UPRID "
-             "JOIN dbo.UPR_CLOSURE c ON c.AncestorUPRID = r.UPRID JOIN dbo.UNIT un ON un.UPRID = c.DescendantUPRID ORDER BY 1;")
-    ua, ub = ([x for x in sql(d, units).splitlines() if x.split('|')[0] not in flagged] for d in (a, b))
-    blank = {x.split('|')[0] for x in ua if x.split('|')[1] in ('-', 'N/A')}
-    assert [x for x in ua if x.split('|')[1] not in ('-', 'N/A')] == ub, (ua, ub)
-    for account in blank:
-        snap_a, snap_b = ('\n'.join(x for x in snap.splitlines() if f'|Condo:{account}:' not in x) for snap in (snap_a, snap_b))
     assert snap_a == snap_b, '\n'.join(
         line for line in __import__('difflib').unified_diff(snap_a.splitlines(), snap_b.splitlines(), lineterm=''))
-    print(f'PASS: standard hostile seed gives identical R10/R16 results ({len(snap_b.splitlines())} snapshot rows; {len(flagged)} flagged accounts Condo -> Property)', flush=True)
+    print(f'PASS: standard hostile seed gives identical R15/R17 results ({len(snap_b.splitlines())} snapshot rows; '
+          f'{len(flagged)} SDAT-only accounts Condo -> flagged Property, none in MA)', flush=True)
 
     # 4. November 3 (R12) layout: the layout check lists the gaps and changes nothing.
     stale = new_database('R12Layout')
