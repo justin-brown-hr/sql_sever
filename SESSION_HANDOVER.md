@@ -1,4 +1,51 @@
-# Current — December 3 R17 CondoUnit rule for SDAT records only (+ C Number address)
+# Current — December 10 R19 client answers of 12/10
+
+R18 (12-09, column rename) was delivered but NOT committed when R19 was built (working tree held R18 +
+`git mv` of the report). Client answers (12/10) to the R17 guide section 5 questions:
+(1) different-account non-C-Number MA record at the SDAT address: "For MA follow the LUCategory only and
+determine entity. Unless there is CNUMBER" = option (b); (2) MA Condo rows with blank Unit: "It should
+be treated as property"; (3) UNKNWN for flagged: yes; (4) "All SDAT with CondoUnit value go as Condo
+else property". No answer on the update-script decisions (R16 guide s.6) or the 11/17 sample query.
+Loader:
+- CONDO_WITHOUT_UNIT block (after CNUMBER_BUILDINGS_END): PathType CONDO rows with no CondoUnit and no
+  Unit -> PathType PROPERTY, #Stage.CondoWithoutUnit = 1, PropertyType ISNULL(.., CONDO), GroupKey
+  PROPERTY|account|address (MA/SDAT blank pair shares it). NeedsUnit 0 for them.
+- MA_ADDRESS_TYPE block: SDAT row, HasMAAccount 0, not IsAddressMatchedUnit, PROPERTY, CondoUnit NULL,
+  and NOT in #CNumberSdatMatch (any outcome - LOADED_ELSEWHERE etc. stay flagged as in R17), MA rows at
+  the same NormalizedStreetAddress (+ZIP5 if both) -> one distinct type: take it, SdatMatchMethod
+  MA_ADDRESS_TYPE, not flagged; >1 types: MA_ADDRESS_TYPE_CONFLICT, flagged UNKNWN.
+- #ParentGroup.CondoWithoutUnit / TypeFromMAAddress; #Reclassify TO_PROPERTY also for those; flag-sync
+  also sets PropertyTypeID from MA when the current type is UNKNWN; #OverlapPairs excludes
+  IsAddressMatchedUnit; type-change review rows now carry ADDRESS_MASTER/MA_Account for MA groups.
+- Metrics 41-62 (new 46, 48, 49, 50; renamed 53-55; 61/62 now "expected 0"); Condo grid MA label
+  "MA Condo with a blank Unit (earlier load; see review)"; report section 5 likewise.
+Upgrade (R15-R18 DB): all-blank Condos convert in place; an account with numbered Units + blank rows
+under one Condo is UNSAFE (needs a 2nd root) -> review, unchanged (test fixture: 00031023, 08000007,
+08100005; +08000004 after R15). Guide recommends a fresh load for those.
+Tests: check_condo_unit_null 10 (new fixture rows 800051-800056 / 8051-8055, R15/R16/R17 upgrade
+sections rewritten), check_cnumber_buildings differential accepts exactly the 00031023 record-50 change
+(blank Unit -> Property; MA account/parcel links move with it; no owner since MA has none).
+Scale (100k MA / 110k SDAT, one run each, 12/10): R19 fresh 1,734 s (R17 same session 1,660 s), rerun
+303 s / 0 writes, report 4 s. The generator's 2,000 SDAT-only rows (2%) sit at MA SF addresses of other
+accounts -> MA_ADDRESS_TYPE (type SF, not flagged); flagged 2,006 -> 6 (seed). 1 MA blank condo row ->
+Property. R17-loaded copy + rename + R19: 380 s, 2,000 flag/type updates, 1 Condo to review (mixed);
+second run 332 s, 0 writes.
+
+# December 9 R18 PROPERTY.CondoUnitNullFlag renamed CondoUnitInd
+
+R17 (12-03) was delivered and committed (cb089e5 = UPR_Main_Loader_2026-12-03_R17.zip). Client 12/9:
+"Change CondoUnitNullFlag to CondoUnitInd" (PROPERTY DDL otherwise identical, BIT NULL). R18 renames
+the column everywhere (DDL, checker CORE via sync_schema_check_core, loader incl. #ParentGroup column,
+preflight + audit images regenerated, report). Same values/meaning (1 = SDAT row w/o CondoUnit, no
+similar MA record). Report file renamed scripts/report_condo_unit_ind.sql (git mv); its column check
+is now its own batch (RAISERROR + SET NOEXEC ON) - before, a missing column failed the batch at
+compile time and the THROW hint never showed. Layout check adds a row naming
+`EXEC sp_rename N'dbo.PROPERTY.CondoUnitNullFlag', N'CondoUnitInd', N'COLUMN';` when only the old
+column exists. Tests: R16/R17 baselines run on a layout renamed back to CondoUnitNullFlag
+(check_condo_unit_null.build_old_name); new check: R17-loaded DB + rename + R18 writes nothing, values
+kept. Scale not rerun (names only). No rule changes; R17 open questions unanswered.
+
+# December 3 R17 CondoUnit rule for SDAT records only (+ C Number address)
 
 R17 was not sent on 12/2; it is re-dated 2026-12-03 (ZIP UPR_Main_Loader_2026-12-03_R17.zip, guide
 CLIENT_MAIN_LOADER_2026-12-03.md; the 12-02 ZIP/guide were removed). Client (12/3): "if the SDAT record

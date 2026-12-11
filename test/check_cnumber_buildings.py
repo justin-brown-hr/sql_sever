@@ -278,7 +278,7 @@ try:
     client_layout(db)
     cnumber_fixture(db)
     output = load(db)
-    assert 'UPR MAIN LOADER 2026-12-03 R17' in output and 'Record layout check passed.' in output and 'C Number: groups=' in output, output[-3000:]
+    assert 'UPR MAIN LOADER 2026-12-10 R19' in output and 'Record layout check passed.' in output and 'C Number: groups=' in output, output[-3000:]
     run_id = re.search(r'Audit RunID: ([0-9a-fA-F-]{36})', output)[1]
     audit = sql(db, (ROOT / 'scripts/check_upr_audit_result.sql').read_text().replace(
         'DECLARE @RunID UNIQUEIDENTIFIER=NULL;', f"DECLARE @RunID UNIQUEIDENTIFIER='{run_id}';"))
@@ -445,7 +445,7 @@ try:
     assert '|LOADED_ELSEWHERE|' in output
     assert roots(up, '07000001') == ['Condo'] and roots(up, 'C000901') == ['Complex']
     # Flagged before the C Number arrived: stays the same flagged Property (not moved).
-    assert roots(up, '07000004') == ['Property'] and sql(up, "SELECT p.CondoUnitNullFlag FROM dbo.PROPERTY p "
+    assert roots(up, '07000004') == ['Property'] and sql(up, "SELECT p.CondoUnitInd FROM dbo.PROPERTY p "
         "JOIN dbo.UPR u ON u.UPRID = p.UPRID WHERE u.AccountNumber = '07000004';") == '1'
     assert sql(up, "SELECT UPRID FROM dbo.EXTERNAL_IDENTIFIER_XREF WHERE SourceSystem = 'KDAT' "
                "AND IdentifierType = 'SOURCE_RECORD_ID' AND IdentifierValue = '9601';") == unit_9601
@@ -455,7 +455,7 @@ try:
     print('PASS: condos loaded before their C Number are reported LOADED_ELSEWHERE, not moved; rerun idempotent', flush=True)
 
     # 3. Differential: no C Numbers in the standard seed -> identical results.
-    a, b = new_database('SeedR15'), new_database('SeedR17')
+    a, b = new_database('SeedR15'), new_database('SeedR19')
     client_layout(a)
     load(a, R15)
     client_layout(b)
@@ -464,19 +464,31 @@ try:
     snap_b = '\n'.join(sorted(sql(b, SNAPSHOT).splitlines()))
     # The only intended difference: SDAT-only accounts without CondoUnit are flagged Properties.
     # R17: no MA record is affected - every flagged account is absent from MA.
-    flagged = sql(b, "SELECT u.AccountNumber FROM dbo.PROPERTY p JOIN dbo.UPR u ON u.UPRID = p.UPRID WHERE p.CondoUnitNullFlag = 1;").split()
+    flagged = sql(b, "SELECT u.AccountNumber FROM dbo.PROPERTY p JOIN dbo.UPR u ON u.UPRID = p.UPRID WHERE p.CondoUnitInd = 1;").split()
     assert flagged and len(set(flagged)) == len(flagged)
-    in_ma = sql(b, "SELECT COUNT(*) FROM dbo.PROPERTY p JOIN dbo.UPR u ON u.UPRID = p.UPRID WHERE p.CondoUnitNullFlag = 1 "
+    in_ma = sql(b, "SELECT COUNT(*) FROM dbo.PROPERTY p JOIN dbo.UPR u ON u.UPRID = p.UPRID WHERE p.CondoUnitInd = 1 "
                 "AND EXISTS (SELECT 1 FROM dbo.MAIncomingTableX1 m WHERE dbo.fn_UPR_NormalizeSDATAccount(m.Account) = u.AccountNumber);")
     assert in_ma == '0', in_ma
     for account in flagged:
         assert roots(a, account) == ['Condo'] and roots(b, account) == ['Property'], account
         snap_a = '\n'.join(x for x in snap_a.splitlines() if f'|Condo:{account}:' not in x)
         snap_b = '\n'.join(x for x in snap_b.splitlines() if f'|Property:{account}:' not in x)
+    # R19 (client 12/10): an MA Condo row without a unit number is a Property of the same account at the
+    # same address. Seed record 50 of 00031023 was R15's blank Unit of that Condo; its MA account and
+    # parcel links go with it (the Condo keeps Units 101 / 102 and its KDAT links). MA has no owner.
+    assert roots(a, '00031023') == ['Condo'] and roots(b, '00031023') == ['Condo', 'Property'], roots(b, '00031023')
+    blank = 'Unit:-:700 CONDO DR BETHESDA 20814:-|'
+    gone = [x for x in snap_a.splitlines()
+            if blank in x or x.startswith('XREF|Condo:00031023:700 CONDO DR BETHESDA 20814:-|ADDRESS_MASTER:')]
+    added = [x for x in snap_b.splitlines() if '|Property:00031023:' in x]
+    assert (len(gone), len(added)) == (10, 12), (gone, added)
+    assert sum('|ADDRESS_MASTER:SOURCE_RECORD_ID|50' in x for x in gone) == sum('|ADDRESS_MASTER:SOURCE_RECORD_ID|50' in x for x in added) == 1
+    snap_a = '\n'.join(x for x in snap_a.splitlines() if x not in gone)
+    snap_b = '\n'.join(x for x in snap_b.splitlines() if x not in added)
     assert snap_a == snap_b, '\n'.join(
         line for line in __import__('difflib').unified_diff(snap_a.splitlines(), snap_b.splitlines(), lineterm=''))
-    print(f'PASS: standard hostile seed gives identical R15/R17 results ({len(snap_b.splitlines())} snapshot rows; '
-          f'{len(flagged)} SDAT-only accounts Condo -> flagged Property, none in MA)', flush=True)
+    print(f'PASS: standard hostile seed gives identical R15/R19 results ({len(snap_b.splitlines())} snapshot rows; '
+          f'{len(flagged)} SDAT-only accounts Condo -> flagged Property, none in MA; the blank MA Condo row is a Property)', flush=True)
 
     # 4. November 3 (R12) layout: the layout check lists the gaps and changes nothing.
     stale = new_database('R12Layout')

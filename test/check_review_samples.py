@@ -69,7 +69,7 @@ def placed(database, ids):
 try:
     db = new_database('ReviewSamples')
     output = load(db)
-    assert 'UPR MAIN LOADER 2026-12-03 R17' in output and 'Record layout check passed.' in output, output[-3000:]
+    assert 'UPR MAIN LOADER 2026-12-10 R19' in output and 'Record layout check passed.' in output, output[-3000:]
     sdat = placed(db, SDAT_IDS)
     assert sdat == {
         '1348': 'Property|Property|00016905|13601 W OLD BALTIMORE RD BOYDS 20841|-',

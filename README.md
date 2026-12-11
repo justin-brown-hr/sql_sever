@@ -5,13 +5,23 @@ SQL Server integration that loads **AddressMaster** and **SDAT** into the **hier
 **Model:** `docs/NewUPRTABLEUSED.docx` + `docs/Response.docx` (COMPLEX).  
 **Old flat model** archived under `legacy/` for reference only - do not run it.
 
-Latest delivery: [December 3 R17](CLIENT_MAIN_LOADER_2026-12-03.md) — the CondoUnit rule applies to
+Latest delivery: [December 10 R19](CLIENT_MAIN_LOADER_2026-12-10.md) — client answers of 12/10:
+an MA Condo row without a Unit value (and an SDAT row of that account without CondoUnit) is a
+Property -> Building of type CONDO, not flagged; an SDAT row without CondoUnit whose account is not
+in MA takes the type of the MA record at the same street address (another account; not at a C Number
+Building) and is not flagged (MA types differ there: flagged UNKNWN). Earlier loads convert in place;
+an account with numbered Units and blank rows under one Condo goes to review.
+Send `UPR_Main_Loader_2026-12-10_R19.zip`.
+Superseded: [December 9 R18](CLIENT_MAIN_LOADER_2026-12-09.md) — client layout 12/9:
+`PROPERTY.CondoUnitNullFlag` renamed `CondoUnitInd` (R16/R17 databases: `sp_rename`, values kept);
+report renamed `scripts/report_condo_unit_ind.sql`.
+Superseded: [December 3 R17](CLIENT_MAIN_LOADER_2026-12-03.md) — the CondoUnit rule applies to
 SDAT records only: an SDAT row without CondoUnit whose account is not in MA, and not at a C Number
-Building address, is a Property with `PROPERTY.CondoUnitNullFlag = 1`; at a C Number Building it is
+Building address, is a Property with `PROPERTY.CondoUnitInd = 1`; at a C Number Building it is
 a Unit without unit number; MA records load as in R15 (R16's MA changes withdrawn); an R16-loaded
-database converts in place. Send `UPR_Main_Loader_2026-12-03_R17.zip`.
+database converts in place.
 Superseded: [December 1 R16](CLIENT_MAIN_LOADER_2026-12-01.md) — flag, statistics
-(`scripts/report_condo_unit_null_flag.sql`), R15 corrections; its rerun table and update-script
+(`scripts/report_condo_unit_ind.sql`), R15 corrections; its rerun table and update-script
 decisions (section 6) still apply.
 Superseded: [November 19 R15](CLIENT_MAIN_LOADER_2026-11-19.md) — record layout of
 11/17/2026 and valid SDAT/MA records no longer sent to Review (`SDAT_MA_MATCH` tiers, MA
@@ -37,7 +47,9 @@ layout-check lists are regenerated from the DDL with `tools/regen_audit_images.p
 ```
 SQL/
 ├── DELIVERY.md                    # Delivery package overview
-├── CLIENT_MAIN_LOADER_2026-12-03.md # Current client run guide (R17)
+├── CLIENT_MAIN_LOADER_2026-12-10.md # Current client run guide (R19, client answers 12/10)
+├── CLIENT_MAIN_LOADER_2026-12-09.md # R18 column rename CondoUnitNullFlag -> CondoUnitInd
+├── CLIENT_MAIN_LOADER_2026-12-03.md # R17 (superseded by R19 for MA Condo rows without a unit number)
 ├── CLIENT_MAIN_LOADER_2026-12-01.md # R16 (superseded; section 6 update-script decisions still open)
 ├── CLIENT_MAIN_LOADER_2026-11-19.md # R15 (superseded, corrected)
 ├── CLIENT_MAIN_LOADER_2026-11-11.md # R14 listing speed + search by address

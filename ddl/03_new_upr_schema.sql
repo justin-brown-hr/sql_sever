@@ -2,8 +2,9 @@
    Project copy: USE database name; the seed INSERTs for REF_ENTITYTYPE,
    REF_CONTACTTYPE, REF_ROLETYPE and REF_ADDRESSROLE also supply the new NOT NULL
    CreationUserID / LastUpdateUserID columns (as sent they fail with Msg 515 and
-   leave those tables empty). PROPERTY.CondoUnitNullFlag added per the client's
-   PROPERTY table of December 2026. Earlier layouts: git history. */
+   leave those tables empty). PROPERTY.CondoUnitInd per the client's PROPERTY
+   table of 2026-12-09 (added 2026-12-01 as CondoUnitNullFlag, renamed by the
+   client). Earlier layouts: git history. */
 /*
 ================================================================================
  DHCA UPR - Physical SQL Server DDL
@@ -314,7 +315,7 @@ CREATE TABLE dbo.PROPERTY
     OwnerName      VARCHAR(200) NULL,
     Parcel         VARCHAR(20) NULL,
     StatusCode     VARCHAR(20) NOT NULL CONSTRAINT DF_PROPERTY_StatusCode DEFAULT ('ACTIVE'),
-    CondoUnitNullFlag BIT NULL,
+    CondoUnitInd BIT NULL,
     CreationDate    DATETIME2(0) NOT NULL CONSTRAINT DF_PROPERTY_CreationDate DEFAULT (SYSUTCDATETIME()),
     DeletedInd   BIT NOT NULL,
     CreationUserID VARCHAR (128) NOT NULL,

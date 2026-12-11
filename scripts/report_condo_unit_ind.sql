@@ -1,20 +1,28 @@
 /*
 ================================================================================
-  CondoUnitNullFlag report - 2026-12-03 (R17)
-  Read-only. Statistics of Properties flagged CondoUnitNullFlag = 1 (SDAT records
-  without a CondoUnit whose account is not in MA), and a check that every Condo
-  loaded from SDAT alone has unit numbers. MA Condos follow MA's LUCategory and
-  Unit column; their blank unit numbers are listed for information.
+  CondoUnitInd report - 2026-12-10 (R19; the column was CondoUnitNullFlag in R16/R17)
+  Read-only. Statistics of Properties flagged CondoUnitInd = 1 (SDAT records
+  without a CondoUnit and without a similar MA record), and a check that every
+  Condo has unit numbers only (R19: a Condo record without a unit number is a
+  Property, from MA and SDAT alike).
 
   Select the UPR database in SSMS, then run the whole file.
   Section 4 also reads dbo.SDATIncomingTableX1 (current incoming rows).
 ================================================================================
 */
 SET NOCOUNT ON;
+/* Column check in its own batch: a missing column would otherwise stop the batch
+   below at compile time with only "Invalid column name". */
+IF COL_LENGTH(N'dbo.PROPERTY', N'CondoUnitInd') IS NULL
+BEGIN
+    IF COL_LENGTH(N'dbo.PROPERTY', N'CondoUnitNullFlag') IS NOT NULL
+        RAISERROR('dbo.PROPERTY.CondoUnitNullFlag was renamed CondoUnitInd (12/9 layout). Run: EXEC sp_rename N''dbo.PROPERTY.CondoUnitNullFlag'', N''CondoUnitInd'', N''COLUMN''; then run this report again.', 16, 1);
+    ELSE
+        RAISERROR('dbo.PROPERTY.CondoUnitInd is missing. Add the column and run the R19 loader first.', 16, 1);
+    SET NOEXEC ON;   -- the rest is only compiled, not run
+END
+GO
 DECLARE @MaxDetailRows INT = 1000;   -- rows in the detail list (section 6)
-
-IF COL_LENGTH(N'dbo.PROPERTY', N'CondoUnitNullFlag') IS NULL
-    THROW 50001, 'dbo.PROPERTY.CondoUnitNullFlag is missing. Add the column and run the R17 loader first.', 1;
 
 DROP TABLE IF EXISTS #Flagged;
 SELECT p.UPRID, p.PropertyID, u.AccountNumber, p.OwnerName, p.Parcel, p.StatusCode,
@@ -27,16 +35,16 @@ OUTER APPLY (
     FROM dbo.UPR_ADDRESS ua INNER JOIN dbo.ADDRESS ad ON ad.AddressID = ua.AddressID
     WHERE ua.UPRID = p.UPRID ORDER BY ua.PrimaryInd DESC, ua.UPRAddressID
 ) a
-WHERE p.CondoUnitNullFlag = 1;
+WHERE p.CondoUnitInd = 1;
 CREATE UNIQUE CLUSTERED INDEX IX_Flagged ON #Flagged (UPRID);
 
 /* 1. Totals */
 SELECT N'1. Totals' AS Section,
     Properties = COUNT(*),
-    Flagged = SUM(CASE WHEN CondoUnitNullFlag = 1 THEN 1 ELSE 0 END),
-    NotFlagged = SUM(CASE WHEN CondoUnitNullFlag = 0 THEN 1 ELSE 0 END),
-    FlagIsNull = SUM(CASE WHEN CondoUnitNullFlag IS NULL THEN 1 ELSE 0 END),
-    FlaggedPercent = CONVERT(DECIMAL(6,2), 100.0 * SUM(CASE WHEN CondoUnitNullFlag = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0))
+    Flagged = SUM(CASE WHEN CondoUnitInd = 1 THEN 1 ELSE 0 END),
+    NotFlagged = SUM(CASE WHEN CondoUnitInd = 0 THEN 1 ELSE 0 END),
+    FlagIsNull = SUM(CASE WHEN CondoUnitInd IS NULL THEN 1 ELSE 0 END),
+    FlaggedPercent = CONVERT(DECIMAL(6,2), 100.0 * SUM(CASE WHEN CondoUnitInd = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0))
 FROM dbo.PROPERTY;
 
 /* 2. By ZIP and city */
@@ -71,9 +79,9 @@ IF OBJECT_ID(N'dbo.SDATIncomingTableX1', N'U') IS NOT NULL
             WHEN TRY_CONVERT(INT, s.DwellingUnits) = 1 THEN N''1'' ELSE N''2 or more'' END
     ORDER BY SDATRows DESC;';
 
-/* 5. Condo check. SDAT-only Condos: every one has a numbered Unit and no blank
-      Unit (expected 0 / 0). MA Condos (an MA record is linked below them) follow
-      MA's LUCategory and Unit column: blank unit numbers there are information. */
+/* 5. Condo check. Every Condo has a numbered Unit and no blank Unit (expected 0 / 0),
+      shown apart for MA Condos (an MA record is linked below them) and SDAT-only
+      Condos. A blank Unit left by an earlier load is listed (it is sent to review). */
 DROP TABLE IF EXISTS #Condo;
 SELECT c.UPRID, u.AccountNumber,
     NumberedUnits = SUM(CASE WHEN un.UnitNumber IS NOT NULL THEN 1 ELSE 0 END),
@@ -91,14 +99,14 @@ WHERE EXISTS (SELECT 1 FROM dbo.UPR_CLOSURE cl
               INNER JOIN dbo.EXTERNAL_IDENTIFIER_XREF x ON x.UPRID = cl.DescendantUPRID
               WHERE cl.AncestorUPRID = k.UPRID AND x.SourceSystem = N'ADDRESS_MASTER');
 SELECT N'5. Condo check' AS Section,
-    CASE WHEN FromMA = 1 THEN N'MA Condo (information)' ELSE N'SDAT-only Condo (expected 0 / 0)' END AS CondoKind,
+    CASE WHEN FromMA = 1 THEN N'MA Condo (expected 0 / 0)' ELSE N'SDAT-only Condo (expected 0 / 0)' END AS CondoKind,
     Condos = COUNT(*),
     NumberedCondoUnits = ISNULL(SUM(NumberedUnits), 0),
     CondosWithoutNumberedUnit = ISNULL(SUM(CASE WHEN NumberedUnits = 0 THEN 1 ELSE 0 END), 0),
     CondoUnitsWithoutNumber = ISNULL(SUM(BlankUnits), 0)
 FROM #Condo GROUP BY FromMA ORDER BY FromMA;
 SELECT N'5. Condo check - records' AS Section,
-    CASE WHEN FromMA = 1 THEN N'MA Condo, unit number blank in MA/SDAT' ELSE N'SDAT-only Condo without unit number' END AS Issue,
+    CASE WHEN FromMA = 1 THEN N'MA Condo with a blank Unit (earlier load; see review)' ELSE N'SDAT-only Condo without unit number' END AS Issue,
     UPRID, AccountNumber, NumberedUnits, BlankUnits
 FROM #Condo WHERE NumberedUnits = 0 OR BlankUnits > 0 ORDER BY FromMA, UPRID;
 
@@ -106,4 +114,6 @@ FROM #Condo WHERE NumberedUnits = 0 OR BlankUnits > 0 ORDER BY FromMA, UPRID;
 SELECT TOP (@MaxDetailRows) N'6. Flagged Properties' AS Section, UPRID, PropertyID, AccountNumber,
     NormalizedAddress, OwnerName, Parcel, StatusCode
 FROM #Flagged ORDER BY AccountNumber, UPRID;
+GO
+SET NOEXEC OFF;
 GO

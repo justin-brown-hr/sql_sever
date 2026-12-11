@@ -1,6 +1,8 @@
-> Current: December 3 R17 - [CondoUnitNullFlag for SDAT records only](CLIENT_MAIN_LOADER_2026-12-03.md).
-> Send `UPR_Main_Loader_2026-12-03_R17.zip` (loader, flag report, layout script, listing, search by address,
-> Property 360 demo, schema check). Replaces R16 ([guide](CLIENT_MAIN_LOADER_2026-12-01.md); its update-script
+> Current: December 10 R19 - [client answers of 12/10](CLIENT_MAIN_LOADER_2026-12-10.md): MA Condo rows without a
+> unit number are Properties; an SDAT row without CondoUnit takes the type of the MA record at its address.
+> Send `UPR_Main_Loader_2026-12-10_R19.zip` (loader, flag report, layout script, listing, search by address,
+> Property 360 demo, schema check). Replaces R18 ([column rename](CLIENT_MAIN_LOADER_2026-12-09.md)), R17
+> ([CondoUnit flag for SDAT records only](CLIENT_MAIN_LOADER_2026-12-03.md)), R16 ([guide](CLIENT_MAIN_LOADER_2026-12-01.md); its update-script
 > decisions are still open) and R15 (regressions). Earlier: R14 [listing speed, search by address](CLIENT_MAIN_LOADER_2026-11-11.md),
 > R13 [data structure changes and index review](CLIENT_MAIN_LOADER_2026-11-06.md).
 > Includes R11 [C Number rule](CLIENT_MAIN_LOADER_2026-11-02.md) and R12 [layout check](CLIENT_MAIN_LOADER_2026-11-03.md).
@@ -25,7 +27,7 @@
 | 2 | **Load script** (MA + SDAT to full hierarchy) | `scripts/load_upr_master.sql` |
 | 3 | **Search procedure** | `scripts/search_upr_master.sql` -> `dbo.usp_UPR_Search` |
 | 4 | **Validation report** (PASS/FAIL checks, works with real data) | `test/run_test_and_results.sql` |
-| 5 | **Current client run guide** | `CLIENT_MAIN_LOADER_2026-12-03.md` |
+| 5 | **Current client run guide** | `CLIENT_MAIN_LOADER_2026-12-10.md` |
 | 6 | **README** (structure, run steps, assumptions) | `README.md` |
 | 7 | **Persistent row auditing** (install before loading) | `scripts/install_upr_audit.sql` |
 | 8 | **Account diagnostics** | `scripts/diagnose_upr_accounts.sql` |

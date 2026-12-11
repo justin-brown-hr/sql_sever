@@ -1,3 +1,9 @@
+> **R19 (December 10, 2026, [CLIENT_MAIN_LOADER_2026-12-10.md](CLIENT_MAIN_LOADER_2026-12-10.md))
+> applies your 12/10 answers**: MA Condo rows without a unit number are Properties, and an SDAT row
+> without CondoUnit takes the type of the MA record at its address. Where R19 differs from this
+> guide, R19 applies. R18 ([CLIENT_MAIN_LOADER_2026-12-09.md](CLIENT_MAIN_LOADER_2026-12-09.md)) renamed
+> `PROPERTY.CondoUnitNullFlag` to `CondoUnitInd`; read the old name as the new one. Use the R19 files.
+
 # December 3 R17 — CondoUnitNullFlag for SDAT records only
 
 Send **UPR_Main_Loader_2026-12-03_R17.zip**. R17 replaces R16.

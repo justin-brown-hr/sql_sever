@@ -1,4 +1,4 @@
-/* RELEASE: UPR MAIN LOADER 2026-12-03 R17
+/* RELEASE: UPR MAIN LOADER 2026-12-10 R19
 ================================================================================
   UPR Master Load Script - Hierarchical model (v2)
 
@@ -148,7 +148,7 @@
 
   December 1 R16: SDAT CondoUnit rule (client) and corrections to R15.
     - SDAT condo records with no CondoUnit are Properties with
-      PROPERTY.CondoUnitNullFlag = 1 (Property -> Building). Others get 0.
+      PROPERTY.CondoUnitInd = 1 (Property -> Building). Others get 0.
     - A Condo always has unit numbers: no blank Condo Units; an MA Condo account
       without any unit number is a Property.
     - Rerun: Condo <-> flagged Property is converted in place when safe, otherwise
@@ -167,7 +167,7 @@
       unit number is a Condo again (not a Property), and an MA or SDAT row without
       a unit number under an MA Condo gets its Unit again (UnitNumber NULL), as
       in R15 and earlier.
-    - CondoUnitNullFlag = 1 only for SDAT rows without a CondoUnit whose account
+    - CondoUnitInd = 1 only for SDAT rows without a CondoUnit whose account
       is not in MA. SDAT rows on MA accounts follow MA and are never flagged.
     - Condo check: SDAT-only Condos (expected 0 problems) are counted apart from
       MA Condos whose MA/SDAT unit number is blank (information).
@@ -178,10 +178,35 @@
       the Unit has no unit number and the row is not flagged (R16 made it a flagged
       Property). It never shares a blank Unit with an MA row. A row already loaded
       elsewhere is not moved (LOADED_ELSEWHERE, as in R11).
+
+  December 9 R18: client layout change only. PROPERTY.CondoUnitNullFlag is renamed
+    CondoUnitInd (same BIT NULL column, same values: 1 = SDAT record without a
+    CondoUnit, loaded as a Property). The notes above use the new name. A database
+    loaded with R16/R17 renames the column first (sp_rename, values kept); the
+    layout check names the command when it finds the old column.
+
+  December 10 R19: client answers to the R17 questions.
+    - A Condo record without a unit number is a Property (client: "MA Condo rows
+      with a blank Unit value ... should be treated as property"; "All SDAT with
+      CondoUnit value go as Condo else property"). Per row: an MA row with
+      LUCategory Condo and a blank Unit, and an SDAT row that follows an MA Condo
+      without a CondoUnit, load as Property -> Building, type CONDO, one Property
+      per account and street address, no Unit. Rows with a unit number stay Units
+      of the Condo, so an account can have a Condo and a Property. MA records are
+      not flagged (CondoUnitInd = 0). C Number groups are unchanged.
+    - An SDAT row without CondoUnit whose account is not in MA, at a street address
+      MA has under another account (not a C Number Building), takes that MA
+      record's type (LUCategory) and is not flagged; it keeps its own record and is
+      not joined to the MA record (client: "follow the LUCategory only and
+      determine entity. Unless there is CNUMBER"). MA types that differ at the
+      address: flagged Property, type UNKNWN, counted.
+    - Loaded earlier: a Condo whose rows all lack unit numbers becomes a Property
+      in place (same UPRID); blank Units under a Condo that also has numbered Units
+      go to review (they need a Property root of their own).
 */
 USE UPRXDB_TEST;
 GO
-PRINT N'UPR MAIN LOADER 2026-12-03 R17';
+PRINT N'UPR MAIN LOADER 2026-12-10 R19';
 GO
 
 /* Required for filtered indexes. SSMS sets these ON, sqlcmd does not:
@@ -305,7 +330,7 @@ INSERT @LoaderColumns(TableName,ColumnName) VALUES
     (N'MAIncomingTableX1',N'XCoordinate'),
     (N'MAIncomingTableX1',N'YCoordinate'),
     (N'MAIncomingTableX1',N'ZipCode'),
-    (N'PROPERTY',N'CondoUnitNullFlag'),
+    (N'PROPERTY',N'CondoUnitInd'),
     (N'PROPERTY',N'CreationDate'),
     (N'PROPERTY',N'CreationUserID'),
     (N'PROPERTY',N'DeletedInd'),
@@ -527,7 +552,7 @@ INSERT @SuppliedColumns(TableName,ColumnName) VALUES
     (N'EXTERNAL_IDENTIFIER_XREF',N'IdentifierValue'),
     (N'EXTERNAL_IDENTIFIER_XREF',N'SourceSystem'),
     (N'EXTERNAL_IDENTIFIER_XREF',N'UPRID'),
-    (N'PROPERTY',N'CondoUnitNullFlag'),
+    (N'PROPERTY',N'CondoUnitInd'),
     (N'PROPERTY',N'CreationDate'),
     (N'PROPERTY',N'CreationUserID'),
     (N'PROPERTY',N'DeletedInd'),
@@ -648,6 +673,12 @@ WHERE t.schema_id=SCHEMA_ID(N'dbo')
   AND c.is_nullable=0 AND c.is_identity=0 AND c.is_computed=0 AND c.default_object_id=0
   AND c.system_type_id<>189 AND c.generated_always_type=0
   AND NOT EXISTS(SELECT 1 FROM @SuppliedColumns s WHERE s.TableName=t.name AND s.ColumnName=c.name);
+/* R18: the client renamed PROPERTY.CondoUnitNullFlag (R16/R17) to CondoUnitInd on
+   2026-12-09. Name the one-line fix; the values are kept by sp_rename. */
+IF COL_LENGTH(N'dbo.PROPERTY',N'CondoUnitInd') IS NULL AND COL_LENGTH(N'dbo.PROPERTY',N'CondoUnitNullFlag') IS NOT NULL
+    INSERT @LayoutIssues(TableName,ColumnName,Issue)
+    VALUES(N'PROPERTY',N'CondoUnitNullFlag',
+        N'Renamed CondoUnitInd (12/9 layout). Run: EXEC sp_rename N''dbo.PROPERTY.CondoUnitNullFlag'', N''CondoUnitInd'', N''COLUMN'';');
 IF EXISTS(SELECT 1 FROM @LayoutIssues)
 BEGIN
     SELECT TableName,ColumnName,Issue FROM @LayoutIssues ORDER BY TableName,ColumnName;
@@ -1785,7 +1816,7 @@ BEGIN TRY
         ZipCode              = dbo.fn_UPR_NormalizeZipCode(s.PremisesZipCode),
         PropertyTypeRaw      = CAST(NULL AS NVARCHAR(50)),
         /* SDAT has no land use. R16 (client rule): an SDAT row with a CondoUnit is a
-           condo; without one it is a Property, flagged CondoUnitNullFlag = 1.
+           condo; without one it is a Property, flagged CondoUnitInd = 1.
            MA still decides accounts that MA also has. */
         PropertyType         = CONVERT(NVARCHAR(6), CASE
             WHEN s.CondoUnit IS NULL THEN NULL ELSE N'CONDO' END),
@@ -1894,7 +1925,8 @@ CREATE TABLE #Stage (
     LooseStreetKey          NVARCHAR(260) NULL,
     SdatMatchMethod         VARCHAR(30)  NULL,
     /* R16: SDAT condo record without CondoUnit, loaded as a flagged Property. */
-    CondoUnitNull           BIT          NOT NULL CONSTRAINT DF_Stage_CondoUnitNull DEFAULT (0)
+    CondoUnitNull           BIT          NOT NULL CONSTRAINT DF_Stage_CondoUnitNull DEFAULT (0),
+    CondoWithoutUnit        BIT          NOT NULL CONSTRAINT DF_Stage_CondoWithoutUnit DEFAULT (0)
 );
 
 INSERT INTO #Stage (
@@ -2330,15 +2362,64 @@ INNER JOIN (
 ) x ON x.CNumber = b.CNumber AND x.NormalizedStreetAddress = b.NormalizedStreetAddress;
 /* CNUMBER_BUILDINGS_END */
 
+/* CONDO_WITHOUT_UNIT_BEGIN
+   R19 (client, 2026-12-10): a Condo record without a unit number is a Property.
+   Every row on the Condo path that has neither a CondoUnit nor a Unit value - an
+   MA row with LUCategory Condo, or an SDAT row that follows an MA Condo - loads as
+   Property -> Building of type CONDO, one Property per account and street address
+   (an MA/SDAT blank pair shares it), no Unit. Rows with a unit number stay Units of
+   the Condo. Runs after SDAT matching and C Number, so SDAT rows still find their
+   MA Condo first. */
+UPDATE #Stage SET PathType = N'PROPERTY', CondoWithoutUnit = 1,
+    PropertyType = ISNULL(PropertyType, N'CONDO'),
+    GroupKey = N'PROPERTY|' + AccountNumber + N'|' + ISNULL(NormalizedFullAddress, N'')
+WHERE IsValid = 1 AND PathType = N'CONDO'
+  AND NULLIF(LTRIM(RTRIM(CondoUnit)), N'') IS NULL
+  AND NULLIF(LTRIM(RTRIM(UnitNumber)), N'') IS NULL;
+/* CONDO_WITHOUT_UNIT_END */
+
+/* MA_ADDRESS_TYPE_BEGIN
+   R19 (client, 2026-12-10): an SDAT row without CondoUnit whose account is not in MA
+   and that is not at a C Number Building address ("Unless there is CNUMBER": there
+   the C Number rule decides, and a row it cannot place - LOADED_ELSEWHERE, ambiguous,
+   not validated - stays a flagged Property as in R17), at a street address that MA
+   has under another account, takes the type of that MA record (its LUCategory) and
+   is not flagged. It keeps its own record (account, owner, parcel) and is not joined
+   to the MA record. MA rows at the address with different types: no type is taken,
+   the row stays a flagged Property of type UNKNWN (counted). An SDAT row with a
+   CondoUnit stays a Condo ("All SDAT with CondoUnit value go as Condo"). */
+IF OBJECT_ID('tempdb..#MAAddressType') IS NOT NULL DROP TABLE #MAAddressType;
+SELECT sd.StageKey, Types = COUNT(DISTINCT ISNULL(ma.PropertyType, N'UNKNWN')),
+    PropertyType = MAX(ISNULL(ma.PropertyType, N'UNKNWN'))
+INTO #MAAddressType
+FROM #Stage sd
+INNER JOIN #Stage ma ON ma.NormalizedStreetAddress = sd.NormalizedStreetAddress
+    AND ma.SourceSystem = N'ADDRESS_MASTER' AND ma.IsValid = 1
+    AND (ma.ZipCode IS NULL OR sd.ZipCode IS NULL
+         OR LEFT(REPLACE(ma.ZipCode, N'-', N''), 5) = LEFT(REPLACE(sd.ZipCode, N'-', N''), 5))
+WHERE sd.SourceSystem = N'KDAT' AND sd.IsValid = 1 AND sd.HasMAAccount = 0
+  AND sd.IsAddressMatchedUnit = 0 AND sd.PathType = N'PROPERTY' AND sd.CondoUnit IS NULL
+  AND NOT EXISTS (SELECT 1 FROM #CNumberSdatMatch c WHERE c.StageKey = sd.StageKey)
+GROUP BY sd.StageKey;
+UPDATE sd SET PropertyType = t.PropertyType, SdatMatchMethod = 'MA_ADDRESS_TYPE'
+FROM #Stage sd INNER JOIN #MAAddressType t ON t.StageKey = sd.StageKey
+WHERE t.Types = 1;
+UPDATE sd SET SdatMatchMethod = 'MA_ADDRESS_TYPE_CONFLICT'
+FROM #Stage sd INNER JOIN #MAAddressType t ON t.StageKey = sd.StageKey
+WHERE t.Types > 1;
+/* MA_ADDRESS_TYPE_END */
+
 /* CONDO_UNIT_NULL_BEGIN
    R16 (client rule): SDAT condo records with no CondoUnit are Properties, flagged
-   PROPERTY.CondoUnitNullFlag = 1. R17 (client): SDAT records only - an SDAT row
+   PROPERTY.CondoUnitInd = 1. R17 (client): SDAT records only - an SDAT row
    whose account is in MA follows MA's LUCategory / C Number grouping and is never
    flagged; MA records are never flagged. R17 (client, December 3): neither is an
-   SDAT row placed as a Unit of a C Number Building by street address (above). */
+   SDAT row placed as a Unit of a C Number Building by street address (above).
+   R19: nor one that took its type from an MA record at the same address. */
 UPDATE #Stage SET CondoUnitNull = 1
 WHERE SourceSystem = N'KDAT' AND IsValid = 1 AND CondoUnit IS NULL AND PathType = N'PROPERTY'
-  AND HasMAAccount = 0 AND IsAddressMatchedUnit = 0;
+  AND HasMAAccount = 0 AND IsAddressMatchedUnit = 0
+  AND (SdatMatchMethod IS NULL OR SdatMatchMethod <> 'MA_ADDRESS_TYPE');
 /* CONDO_UNIT_NULL_END */
 
 SET @CNumberGroups = (SELECT COUNT(DISTINCT CNumber) FROM #CNumberBuilding);
@@ -2366,12 +2447,18 @@ UPDATE s SET ClassificationReason = CASE
         THEN N'SDAT address differs from MA; the account has one MA parent: joined it'
     WHEN SdatMatchMethod = 'OWN_PROPERTY'
         THEN N'SDAT account is in MA but no MA parent of the account has this address: own Property'
+    WHEN CondoWithoutUnit = 1
+        THEN N'Condo record without a unit number (MA Unit / SDAT CondoUnit blank): Property, type CONDO, not flagged'
+    WHEN SdatMatchMethod = 'MA_ADDRESS_TYPE'
+        THEN N'SDAT row without CondoUnit, account not in MA: type from the MA record at the same street address; Property, not flagged'
+    WHEN SdatMatchMethod = 'MA_ADDRESS_TYPE_CONFLICT'
+        THEN N'SDAT row without CondoUnit, account not in MA: MA records at the same street address differ in type; Property, CondoUnitInd = 1'
     WHEN IsAddressMatchedUnit = 1 AND CondoUnit IS NULL
         THEN N'SDAT row without CondoUnit at a validated C Number Building address: Unit without unit number, not flagged'
     WHEN IsAddressMatchedUnit = 1 THEN N'SDAT condo matched by street address to a validated C Number Building: Unit'
     WHEN IsComplexAccount = 1 THEN N'MA multifamily/apartment account with multiple street addresses: Complex'
     WHEN SourceSystem = N'ADDRESS_MASTER' THEN N'MA record type and address determine the parent'
-    WHEN CondoUnitNull = 1 THEN N'SDAT condo record without CondoUnit: Property, CondoUnitNullFlag = 1'
+    WHEN CondoUnitNull = 1 THEN N'SDAT condo record without CondoUnit: Property, CondoUnitInd = 1'
     WHEN HasMAAccount = 1 THEN N'SDAT matched the MA parent; MA classification takes precedence'
     ELSE N'SDAT-only account: Condo' END
 FROM #Stage s;
@@ -2515,7 +2602,9 @@ SELECT
     /* Neither incoming table supplies a community name. */
     CommunityName = CAST(NULL AS VARCHAR(200)),
     ParcelID = MAX(CASE WHEN s.IsAddressMatchedUnit = 0 THEN s.ParcelID END),
-    CondoUnitNullFlag = MAX(CONVERT(INT, s.CondoUnitNull)),
+    CondoUnitInd = MAX(CONVERT(INT, s.CondoUnitNull)),
+    CondoWithoutUnit = MAX(CONVERT(INT, s.CondoWithoutUnit)),
+    TypeFromMAAddress = MAX(CASE WHEN s.SdatMatchMethod = 'MA_ADDRESS_TYPE' THEN 1 ELSE 0 END),
     EntityTypeID = CASE s.PathType
         WHEN N'COMPLEX' THEN @EtComplex
         WHEN N'CONDO' THEN @EtCondo
@@ -2661,10 +2750,11 @@ SET @InvalidRows = (SELECT COUNT(*) FROM #Stage WHERE IsValid = 0);
 /* CONDO_UNIT_RECLASSIFY_BEGIN
    R16: the CondoUnit rule on records an earlier run already loaded. The root keeps
    its UPRID, Building, address, contact and source links:
-     TO_PROPERTY  existing Condo root, its records now have no CondoUnit
-     TO_CONDO     flagged Property root, its records now have a CondoUnit, or
-                  (R17) a Property of type CONDO: R16 loaded an MA Condo account
-                  without unit numbers as a Property; MA's LUCategory decides again
+     TO_PROPERTY  existing Condo root, its records now have no CondoUnit, or (R19)
+                  no unit number at all (MA Unit / SDAT CondoUnit blank), or take
+                  their type from the MA record at the same address
+     TO_CONDO     flagged Property root, its records now have a CondoUnit, or a
+                  Property of type CONDO whose records now have a unit number
    Only when the root is the account's only root, the group is the account's only
    incoming group, every linked source record is in that group and nothing was
    maintained by hand. Anything else goes to review; no second tree is built. */
@@ -2679,11 +2769,12 @@ INNER JOIN dbo.EXTERNAL_IDENTIFIER_XREF x ON x.SourceSystem = s.SourceSystem
     AND x.IdentifierType = N'SOURCE_RECORD_ID' AND x.IdentifierValue = s.SourceRecordID
 INNER JOIN dbo.UPR_CLOSURE cl ON cl.DescendantUPRID = x.UPRID
 INNER JOIN dbo.UPR r ON r.UPRID = cl.AncestorUPRID AND r.ParentUPRID IS NULL
-WHERE (g.PathType = N'PROPERTY' AND g.CondoUnitNullFlag = 1 AND r.EntityTypeID = @EtCondo)
+WHERE (g.PathType = N'PROPERTY' AND (g.CondoUnitInd = 1 OR g.CondoWithoutUnit = 1 OR g.TypeFromMAAddress = 1)
+       AND r.EntityTypeID = @EtCondo)
    OR (g.PathType = N'CONDO' AND r.EntityTypeID = @EtProperty
        AND EXISTS (SELECT 1 FROM dbo.PROPERTY p
                    LEFT JOIN dbo.REF_PROPERTYTYPE pt ON pt.PropertyTypeID = p.PropertyTypeID
-                   WHERE p.UPRID = r.UPRID AND (p.CondoUnitNullFlag = 1 OR pt.PropertyTypeCode = N'CONDO')));
+                   WHERE p.UPRID = r.UPRID AND (p.CondoUnitInd = 1 OR pt.PropertyTypeCode = N'CONDO')));
 
 UPDATE c SET IsSafe = 1
 FROM #Reclassify c
@@ -2761,7 +2852,7 @@ OUTPUT N'PROPERTY',deleted.[UPRID],deleted.[PropertyID],'DELETE',
         N'OwnerName = ' + CASE WHEN deleted.[OwnerName] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[OwnerName],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
         N'Parcel = ' + CASE WHEN deleted.[Parcel] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[Parcel],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
         N'StatusCode = ' + CASE WHEN deleted.[StatusCode] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[StatusCode],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
-        N'CondoUnitNullFlag = ' + CASE WHEN deleted.[CondoUnitNullFlag] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[CondoUnitNullFlag],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'CondoUnitInd = ' + CASE WHEN deleted.[CondoUnitInd] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[CondoUnitInd],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
         N'CreationDate = ' + CASE WHEN deleted.[CreationDate] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[CreationDate],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
         N'DeletedInd = ' + CASE WHEN deleted.[DeletedInd] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[DeletedInd],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
         N'CreationUserID = ' + CASE WHEN deleted.[CreationUserID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[CreationUserID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
@@ -2792,12 +2883,23 @@ OUTPUT N'UPRMATCHREVIEW_Q',inserted.[UPRID],inserted.[UPRMatchReviewID],'INSERT'
         N'ReviewStatus = ' + CASE WHEN inserted.[ReviewStatus] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[ReviewStatus],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
         N'Decision = ' + CASE WHEN inserted.[Decision] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[Decision],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END
 INTO #AuditEvents(EntityName,UPRID,EntityRecordID,OperationType,OldValues,NewValue)
-SELECT DISTINCT c.UPRID, N'KDAT', N'', N'', LEFT(c.AccountNumber, 30), NULL, N'AMBIGUOUS_CANDIDATES', @Now, N'PENDING_REVIEW',
+/* R19: MA rows reach this review too (MA Condo rows without a unit number); the
+   source and account columns follow the group's rows (before R19: always KDAT). */
+SELECT c.UPRID, CASE WHEN MAX(src.HasMA) = 1 THEN N'ADDRESS_MASTER' ELSE N'KDAT' END, N'', N'',
+    CASE WHEN MAX(src.HasSDAT) = 1 THEN LEFT(MIN(c.AccountNumber), 30) END,
+    CASE WHEN MAX(src.HasMA) = 1 THEN LEFT(MIN(c.AccountNumber), 30) END,
+    N'AMBIGUOUS_CANDIDATES', @Now, N'PENDING_REVIEW',
     N'CondoUnit changed the Condo/Property type of a loaded record that cannot be converted safely; review its root, units and source links.'
 FROM #Reclassify c
+CROSS APPLY (
+    SELECT HasMA = MAX(CASE WHEN s.SourceSystem = N'ADDRESS_MASTER' THEN 1 ELSE 0 END),
+           HasSDAT = MAX(CASE WHEN s.SourceSystem = N'KDAT' THEN 1 ELSE 0 END)
+    FROM #Stage s WHERE s.GroupKey = c.GroupKey
+) src
 WHERE c.IsSafe = 0
   AND NOT EXISTS (SELECT 1 FROM dbo.UPRMATCHREVIEW_Q q WHERE q.UPRID = c.UPRID
-      AND q.Decision = N'CondoUnit changed the Condo/Property type of a loaded record that cannot be converted safely; review its root, units and source links.');
+      AND q.Decision = N'CondoUnit changed the Condo/Property type of a loaded record that cannot be converted safely; review its root, units and source links.')
+GROUP BY c.UPRID;
 SET @ReviewInserted = @ReviewInserted + @@ROWCOUNT;
 UPDATE s SET IsValid = 0, ReviewReason = N'AMBIGUOUS_CANDIDATES', CondoUnitNull = 0,
     ClassificationReason = N'CondoUnit changed the Condo/Property type of a loaded record; existing records need review first'
@@ -2999,7 +3101,7 @@ WHERE pm.PathType = N'COMPLEX'
   AND NOT EXISTS (SELECT 1 FROM dbo.COMPLEX c WHERE c.UPRID = pm.UPRID);
 SET @ComplexInserted = @@ROWCOUNT;
 
-INSERT INTO dbo.PROPERTY (UPRID, PropertyTypeID, PropertyName, OwnerName, Parcel, StatusCode, CondoUnitNullFlag,
+INSERT INTO dbo.PROPERTY (UPRID, PropertyTypeID, PropertyName, OwnerName, Parcel, StatusCode, CondoUnitInd,
     CreationDate, DeletedInd, CreationUserID, LastUpdateUserID, LastUpdateDate)
 
 OUTPUT N'PROPERTY',inserted.[UPRID],inserted.[PropertyID],'INSERT',
@@ -3011,7 +3113,7 @@ OUTPUT N'PROPERTY',inserted.[UPRID],inserted.[PropertyID],'INSERT',
         N'OwnerName = ' + CASE WHEN inserted.[OwnerName] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[OwnerName],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
         N'Parcel = ' + CASE WHEN inserted.[Parcel] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[Parcel],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
         N'StatusCode = ' + CASE WHEN inserted.[StatusCode] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[StatusCode],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
-        N'CondoUnitNullFlag = ' + CASE WHEN inserted.[CondoUnitNullFlag] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[CondoUnitNullFlag],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'CondoUnitInd = ' + CASE WHEN inserted.[CondoUnitInd] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[CondoUnitInd],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
         N'CreationDate = ' + CASE WHEN inserted.[CreationDate] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[CreationDate],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
         N'DeletedInd = ' + CASE WHEN inserted.[DeletedInd] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[DeletedInd],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
         N'CreationUserID = ' + CASE WHEN inserted.[CreationUserID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[CreationUserID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
@@ -3025,7 +3127,7 @@ SELECT
     pm.OwnerName,
     LEFT(pm.ParcelID, 20),
     N'ACTIVE',
-    CONVERT(BIT, g.CondoUnitNullFlag),
+    CONVERT(BIT, g.CondoUnitInd),
     @NowUtc, 0, @AuditUser, @AuditUser, @NowUtc
 FROM #ParentMap pm
 INNER JOIN #ParentGroup g ON g.GroupKey = pm.GroupKey
@@ -3035,8 +3137,13 @@ WHERE pm.PathType = N'PROPERTY'
 SET @PropertyInserted = @@ROWCOUNT;
 
 /* R16: keep the flag in step with the incoming records (set, or cleared when MA now
-   has the account). Properties of other accounts are not touched. */
-UPDATE p SET CondoUnitNullFlag = f.Flag, LastUpdateUserID = @AuditUser, LastUpdateDate = @NowUtc
+   has the account). Properties of other accounts are not touched. R19: a Property
+   whose SDAT record now takes its type from the MA record at the same address gets
+   that type, only when its type is UNKNWN (a known type is never overwritten). */
+UPDATE p SET CondoUnitInd = f.Flag,
+    PropertyTypeID = CASE WHEN f.MATypeID IS NOT NULL AND cur.PropertyTypeCode = N'UNKNWN'
+        THEN f.MATypeID ELSE p.PropertyTypeID END,
+    LastUpdateUserID = @AuditUser, LastUpdateDate = @NowUtc
 OUTPUT N'PROPERTY',inserted.[UPRID],inserted.[PropertyID],'UPDATE',
     CONVERT(NVARCHAR(MAX),N'') + N'PropertyID = ' + CASE WHEN deleted.[PropertyID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[PropertyID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
         N'UPRID = ' + CASE WHEN deleted.[UPRID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[UPRID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
@@ -3045,7 +3152,7 @@ OUTPUT N'PROPERTY',inserted.[UPRID],inserted.[PropertyID],'UPDATE',
         N'OwnerName = ' + CASE WHEN deleted.[OwnerName] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[OwnerName],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
         N'Parcel = ' + CASE WHEN deleted.[Parcel] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[Parcel],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
         N'StatusCode = ' + CASE WHEN deleted.[StatusCode] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[StatusCode],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
-        N'CondoUnitNullFlag = ' + CASE WHEN deleted.[CondoUnitNullFlag] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[CondoUnitNullFlag],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'CondoUnitInd = ' + CASE WHEN deleted.[CondoUnitInd] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[CondoUnitInd],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
         N'CreationDate = ' + CASE WHEN deleted.[CreationDate] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[CreationDate],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
         N'DeletedInd = ' + CASE WHEN deleted.[DeletedInd] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[DeletedInd],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
         N'CreationUserID = ' + CASE WHEN deleted.[CreationUserID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),deleted.[CreationUserID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
@@ -3058,7 +3165,7 @@ OUTPUT N'PROPERTY',inserted.[UPRID],inserted.[PropertyID],'UPDATE',
         N'OwnerName = ' + CASE WHEN inserted.[OwnerName] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[OwnerName],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
         N'Parcel = ' + CASE WHEN inserted.[Parcel] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[Parcel],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
         N'StatusCode = ' + CASE WHEN inserted.[StatusCode] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[StatusCode],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
-        N'CondoUnitNullFlag = ' + CASE WHEN inserted.[CondoUnitNullFlag] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[CondoUnitNullFlag],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
+        N'CondoUnitInd = ' + CASE WHEN inserted.[CondoUnitInd] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[CondoUnitInd],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
         N'CreationDate = ' + CASE WHEN inserted.[CreationDate] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[CreationDate],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
         N'DeletedInd = ' + CASE WHEN inserted.[DeletedInd] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[DeletedInd],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
         N'CreationUserID = ' + CASE WHEN inserted.[CreationUserID] IS NULL THEN N'<NULL>' ELSE N'"' + REPLACE(REPLACE(REPLACE(REPLACE(CONVERT(NVARCHAR(MAX),inserted.[CreationUserID],126),N'\',N'\\'),N'"',N'""'),NCHAR(13),N'\r'),NCHAR(10),N'\n') + N'"' END + NCHAR(10) +
@@ -3068,11 +3175,15 @@ INTO #AuditEvents(EntityName,UPRID,EntityRecordID,OperationType,OldValues,NewVal
 
 FROM dbo.PROPERTY p
 INNER JOIN (
-    SELECT pm.UPRID, Flag = CONVERT(BIT, MAX(g.CondoUnitNullFlag))
+    SELECT pm.UPRID, Flag = CONVERT(BIT, MAX(g.CondoUnitInd)),
+        MATypeID = MAX(CASE WHEN g.TypeFromMAAddress = 1 AND g.PropertyType <> N'UNKNWN' THEN gt.PropertyTypeID END)
     FROM #ParentMap pm INNER JOIN #ParentGroup g ON g.GroupKey = pm.GroupKey
+    LEFT JOIN dbo.REF_PROPERTYTYPE gt ON gt.PropertyTypeCode = g.PropertyType
     WHERE pm.PathType = N'PROPERTY' GROUP BY pm.UPRID
 ) f ON f.UPRID = p.UPRID
-WHERE ISNULL(p.CondoUnitNullFlag, 0) <> f.Flag;
+LEFT JOIN dbo.REF_PROPERTYTYPE cur ON cur.PropertyTypeID = p.PropertyTypeID
+WHERE ISNULL(p.CondoUnitInd, 0) <> f.Flag
+   OR (f.MATypeID IS NOT NULL AND cur.PropertyTypeCode = N'UNKNWN' AND f.MATypeID <> p.PropertyTypeID);
 DECLARE @CondoFlagChanged INT = @@ROWCOUNT;
 
 INSERT INTO dbo.CONDO (UPRID, OwnerName, StatusCode,
@@ -3187,8 +3298,9 @@ DELETE r FROM #OverlapRepair r WHERE EXISTS (SELECT 1 FROM #OverlapRepair other
     WHERE other.MAStageKey <> r.MAStageKey
       AND (other.DropUnit IN (r.DropUnit,r.KeepUnit) OR other.KeepUnit IN (r.DropUnit,r.KeepUnit)));
 
-/* R16: a Condo converted to a flagged Property has no blank Unit; its source links
-   move to the Property root, as on a first load. */
+/* R16: a Condo converted to a Property (flagged, or R19: no unit number / type
+   from MA) has no blank Unit; its source links move to the Property root, as on a
+   first load. */
 IF OBJECT_ID('tempdb..#BlankUnit') IS NOT NULL DROP TABLE #BlankUnit;
 SELECT KeepUnit = c.UPRID, DropUnit = un.UPRID, BuildingUPRID = b.UPRID, b.BuildingID
 INTO #BlankUnit
@@ -4214,9 +4326,13 @@ IF OBJECT_ID('tempdb..#UnitSrc') IS NOT NULL DROP TABLE #UnitSrc;
             NULLIF(LTRIM(RTRIM(s.UnitNumber)), N'')
         ),
         NeedsUnit = CASE
-            /* R17: as in R15. A blank Unit is only under an MA parent: an MA Condo,
-               or a C Number Building that an SDAT row without CondoUnit joined by
-               street address. An SDAT-only row without CondoUnit is a flagged Property. */
+            /* R19: a Condo record without a unit number is a Property (no Unit), and
+               an SDAT row that took its type from an MA record at its address is its
+               own Property (no Unit). Condo rows always have a unit number now. A
+               blank Unit remains only under a Complex / MultiFamily Property, e.g. a
+               C Number Building that an SDAT row without CondoUnit joined. */
+            WHEN s.CondoWithoutUnit = 1 THEN 0
+            WHEN s.SdatMatchMethod = 'MA_ADDRESS_TYPE' THEN 0
             WHEN s.PathType = N'CONDO' THEN 1
             WHEN NULLIF(LTRIM(RTRIM(s.CondoUnit)), N'') IS NOT NULL THEN 1
             WHEN NULLIF(LTRIM(RTRIM(s.UnitNumber)), N'') IS NOT NULL THEN 1
@@ -5288,21 +5404,26 @@ PRINT N'================================================================';
    millions of rows on a full load, so they appear only when requested. */
 /* R16: CondoUnit statistics and Condo entity check. */
 DECLARE @SdatWithUnit INT, @SdatNoUnit INT, @SdatNoUnitReview INT, @SdatNoUnitMA INT, @SdatNoUnitFlagged INT,
-    @SdatNoUnitCNumber INT,
+    @SdatNoUnitCNumber INT, @SdatNoUnitMAType INT, @SdatNoUnitTypeConflict INT, @MACondoNoUnitRows INT,
+    @SdatCondoNoUnitRows INT,
         @FlaggedThisRun INT, @FlaggedInDb INT, @CondoRoots INT, @CondoNoUnit INT, @CondoBlankUnit INT,
         @MACondoNoUnit INT, @MACondoBlankUnit INT;
 SELECT @SdatWithUnit = SUM(CASE WHEN CondoUnit IS NOT NULL THEN 1 ELSE 0 END),
     @SdatNoUnit = SUM(CASE WHEN CondoUnit IS NULL THEN 1 ELSE 0 END),
     @SdatNoUnitReview = SUM(CASE WHEN CondoUnit IS NULL AND IsValid = 0 THEN 1 ELSE 0 END),
     @SdatNoUnitMA = SUM(CASE WHEN CondoUnit IS NULL AND IsValid = 1 AND CondoUnitNull = 0
-        AND IsAddressMatchedUnit = 0 THEN 1 ELSE 0 END),
+        AND IsAddressMatchedUnit = 0 AND ISNULL(SdatMatchMethod, '') <> 'MA_ADDRESS_TYPE' THEN 1 ELSE 0 END),
     @SdatNoUnitCNumber = SUM(CASE WHEN CondoUnit IS NULL AND IsAddressMatchedUnit = 1 THEN 1 ELSE 0 END),
-    @SdatNoUnitFlagged = SUM(CONVERT(INT, CondoUnitNull))
+    @SdatNoUnitMAType = SUM(CASE WHEN CondoUnit IS NULL AND IsValid = 1 AND SdatMatchMethod = 'MA_ADDRESS_TYPE' THEN 1 ELSE 0 END),
+    @SdatNoUnitFlagged = SUM(CONVERT(INT, CondoUnitNull)),
+    @SdatNoUnitTypeConflict = SUM(CASE WHEN CondoUnitNull = 1 AND SdatMatchMethod = 'MA_ADDRESS_TYPE_CONFLICT' THEN 1 ELSE 0 END),
+    @SdatCondoNoUnitRows = SUM(CASE WHEN IsValid = 1 AND CondoWithoutUnit = 1 THEN 1 ELSE 0 END)
 FROM #Stage WHERE SourceSystem = N'KDAT';
+SET @MACondoNoUnitRows = (SELECT COUNT(*) FROM #Stage WHERE SourceSystem = N'ADDRESS_MASTER' AND IsValid = 1 AND CondoWithoutUnit = 1);
 SELECT @FlaggedThisRun = COUNT(DISTINCT pm.UPRID)
 FROM #ParentMap pm INNER JOIN #ParentGroup g ON g.GroupKey = pm.GroupKey
-WHERE pm.PathType = N'PROPERTY' AND g.CondoUnitNullFlag = 1;
-SELECT @FlaggedInDb = COUNT(*) FROM dbo.PROPERTY WHERE CondoUnitNullFlag = 1;
+WHERE pm.PathType = N'PROPERTY' AND g.CondoUnitInd = 1;
+SELECT @FlaggedInDb = COUNT(*) FROM dbo.PROPERTY WHERE CondoUnitInd = 1;
 IF OBJECT_ID('tempdb..#CondoCheck') IS NOT NULL DROP TABLE #CondoCheck;
 SELECT c.UPRID, u.AccountNumber,
     NumberedUnits = SUM(CASE WHEN un.UnitNumber IS NOT NULL THEN 1 ELSE 0 END),
@@ -5314,8 +5435,9 @@ INNER JOIN dbo.UPR u ON u.UPRID = c.UPRID
 LEFT JOIN dbo.UPR_CLOSURE cl ON cl.AncestorUPRID = c.UPRID
 LEFT JOIN dbo.UNIT un ON un.UPRID = cl.DescendantUPRID
 GROUP BY c.UPRID, u.AccountNumber;
-/* R17: an MA Condo (an MA record is linked below it) follows MA's LUCategory and
-   Unit column; the CondoUnit rule and its expected-0 check are for SDAT-only Condos. */
+/* R17: split by MA Condos (an MA record is linked below them) and SDAT-only Condos.
+   R19: both are expected to have unit numbers only; a blank Unit left under a Condo
+   by an earlier load is counted here and sent to review. */
 UPDATE k SET FromMA = 1
 FROM #CondoCheck k
 WHERE EXISTS (SELECT 1 FROM dbo.UPR_CLOSURE cl
@@ -5370,24 +5492,28 @@ FROM (VALUES
     (38, N'C Number', N'SDAT condo rows assigned as Units', CONVERT(NVARCHAR(20),@CNumberSdatAssigned)),
     (39, N'C Number', N'Existing Units given SDAT account', CONVERT(NVARCHAR(20),@UnitAccountsSet)),
     (40, N'C Number', N'Unit owner contacts linked',        CONVERT(NVARCHAR(20),@UnitOwnerContacts)),
-    (41, N'CondoUnit', N'SDAT rows with a CondoUnit',       CONVERT(NVARCHAR(20),@SdatWithUnit)),
-    (42, N'CondoUnit', N'SDAT rows without a CondoUnit',    CONVERT(NVARCHAR(20),@SdatNoUnit)),
+    (41, N'CondoUnit', N'SDAT rows with a CondoUnit', CONVERT(NVARCHAR(20),@SdatWithUnit)),
+    (42, N'CondoUnit', N'SDAT rows without a CondoUnit', CONVERT(NVARCHAR(20),@SdatNoUnit)),
     (43, N'CondoUnit', N'  of these: rejected to Review_Q', CONVERT(NVARCHAR(20),@SdatNoUnitReview)),
     (44, N'CondoUnit', N'  of these: account in MA, follow MA (not flagged)', CONVERT(NVARCHAR(20),@SdatNoUnitMA)),
     (45, N'CondoUnit', N'  of these: account not in MA, at a C Number Building address: Unit, not flagged', CONVERT(NVARCHAR(20),@SdatNoUnitCNumber)),
-    (46, N'CondoUnit', N'  of these: account not in MA, loaded as flagged Property', CONVERT(NVARCHAR(20),@SdatNoUnitFlagged)),
-    (47, N'CondoUnit', N'Flagged Properties touched by this run', CONVERT(NVARCHAR(20),@FlaggedThisRun)),
-    (48, N'CondoUnit', N'Flagged Properties in database',   CONVERT(NVARCHAR(20),@FlaggedInDb)),
-    (49, N'CondoUnit', N'Flag set or cleared on existing Properties', CONVERT(NVARCHAR(20),@CondoFlagChanged)),
-    (50, N'CondoUnit', N'Existing Condos converted to flagged Property', CONVERT(NVARCHAR(20),@CondoToProperty)),
-    (51, N'CondoUnit', N'Properties converted to Condo (flagged, or R16 MA Condo)', CONVERT(NVARCHAR(20),@PropertyToCondo)),
-    (52, N'CondoUnit', N'Type changes sent to review',      CONVERT(NVARCHAR(20),@ReclassifyReview)),
-    (53, N'Groups', N'Other parent-type changes sent to review', CONVERT(NVARCHAR(20),@TypeChangeReview)),
-    (54, N'Condo check', N'Condo records in database',      CONVERT(NVARCHAR(20),@CondoRoots)),
-    (55, N'Condo check', N'SDAT-only Condos without a numbered Unit (expected 0)', CONVERT(NVARCHAR(20),@CondoNoUnit)),
-    (56, N'Condo check', N'SDAT-only Condo Units without a unit number (expected 0)', CONVERT(NVARCHAR(20),@CondoBlankUnit)),
-    (57, N'Condo check', N'MA Condos without a numbered Unit (MA LUCategory; information)', CONVERT(NVARCHAR(20),@MACondoNoUnit)),
-    (58, N'Condo check', N'MA Condo Units without a unit number (blank in MA/SDAT; information)', CONVERT(NVARCHAR(20),@MACondoBlankUnit))
+    (46, N'CondoUnit', N'  of these: account not in MA, type from the MA record at the same address: Property, not flagged', CONVERT(NVARCHAR(20),@SdatNoUnitMAType)),
+    (47, N'CondoUnit', N'  of these: account not in MA, loaded as flagged Property', CONVERT(NVARCHAR(20),@SdatNoUnitFlagged)),
+    (48, N'CondoUnit', N'    of which: MA records at the same address differ in type', CONVERT(NVARCHAR(20),@SdatNoUnitTypeConflict)),
+    (49, N'CondoUnit', N'MA Condo rows without a unit number, loaded as Property', CONVERT(NVARCHAR(20),@MACondoNoUnitRows)),
+    (50, N'CondoUnit', N'SDAT rows on an MA Condo without CondoUnit, loaded as Property', CONVERT(NVARCHAR(20),@SdatCondoNoUnitRows)),
+    (51, N'CondoUnit', N'Flagged Properties touched by this run', CONVERT(NVARCHAR(20),@FlaggedThisRun)),
+    (52, N'CondoUnit', N'Flagged Properties in database', CONVERT(NVARCHAR(20),@FlaggedInDb)),
+    (53, N'CondoUnit', N'Flag set or cleared, or UNKNWN type set from MA, on existing Properties', CONVERT(NVARCHAR(20),@CondoFlagChanged)),
+    (54, N'CondoUnit', N'Existing Condos converted to Property (no unit numbers)', CONVERT(NVARCHAR(20),@CondoToProperty)),
+    (55, N'CondoUnit', N'Properties converted to Condo (unit number now present)', CONVERT(NVARCHAR(20),@PropertyToCondo)),
+    (56, N'CondoUnit', N'Type changes sent to review', CONVERT(NVARCHAR(20),@ReclassifyReview)),
+    (57, N'Groups', N'Other parent-type changes sent to review', CONVERT(NVARCHAR(20),@TypeChangeReview)),
+    (58, N'Condo check', N'Condo records in database', CONVERT(NVARCHAR(20),@CondoRoots)),
+    (59, N'Condo check', N'SDAT-only Condos without a numbered Unit (expected 0)', CONVERT(NVARCHAR(20),@CondoNoUnit)),
+    (60, N'Condo check', N'SDAT-only Condo Units without a unit number (expected 0)', CONVERT(NVARCHAR(20),@CondoBlankUnit)),
+    (61, N'Condo check', N'MA Condos without a numbered Unit (expected 0)', CONVERT(NVARCHAR(20),@MACondoNoUnit)),
+    (62, N'Condo check', N'MA Condo Units without a unit number (expected 0)', CONVERT(NVARCHAR(20),@MACondoBlankUnit))
 ) v([Order], Section, Metric, [Value])
 ORDER BY [Order];
 
@@ -5400,7 +5526,7 @@ GROUP BY s.SourceSystem, s.PathType, s.IsValid, s.ReviewReason
 ORDER BY s.SourceSystem, Outcome, s.PathType, ReviewReason;
 
 /* R16: statistics of the flagged records (SDAT rows without CondoUnit on accounts not in MA). */
-SELECT N'CondoUnitNullFlag = 1' AS RecordKind, v.Breakdown, v.Item, COUNT(*) AS SDATRows
+SELECT N'CondoUnitInd = 1' AS RecordKind, v.Breakdown, v.Item, COUNT(*) AS SDATRows
 FROM #Stage s
 CROSS APPLY (VALUES
     (1, N'ZIP / City', ISNULL(LEFT(s.ZipCode, 5), N'(no ZIP)') + N' ' + ISNULL(s.City, N'(no city)')),
@@ -5415,10 +5541,11 @@ CROSS APPLY (VALUES
 WHERE s.CondoUnitNull = 1
 GROUP BY v.Seq, v.Breakdown, v.Item
 ORDER BY v.Seq, SDATRows DESC, v.Item;
-/* Condos with a missing unit number: SDAT-only ones break the CondoUnit rule
-   (expected: none); MA ones are as MA's Unit column has them (information). */
+/* Condos with a missing unit number: expected none. R19: an MA Condo row without
+   a unit number is a Property, so an MA one listed here was loaded by an earlier
+   release as a blank Unit of a Condo that also has numbered Units (sent to review). */
 SELECT TOP (500) CASE WHEN FromMA = 0 THEN N'SDAT-only Condo without unit number'
-        ELSE N'MA Condo, unit number blank in MA/SDAT' END AS Issue,
+        ELSE N'MA Condo with a blank Unit (earlier load; see review)' END AS Issue,
     UPRID, AccountNumber, NumberedUnits, BlankUnits
 FROM #CondoCheck WHERE NumberedUnits = 0 OR BlankUnits > 0 ORDER BY FromMA, UPRID;
 
