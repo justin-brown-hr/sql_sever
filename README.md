@@ -12,6 +12,10 @@ in MA takes the type of the MA record at the same street address (another accoun
 Building) and is not flagged (MA types differ there: flagged UNKNWN). Earlier loads convert in place;
 an account with numbered Units and blank rows under one Condo goes to review.
 Send `UPR_Main_Loader_2026-12-10_R19.zip`.
+Withdrawn: [December 11 R20](CLIENT_MAIN_LOADER_2026-12-11.md) (one record per account, MA Condo and
+NULL-LUCategory changes) - withdrawn on 12/14 at the client's request ("Process should remain as
+previous rules ... We have resolved all issues with MA"). Do not send `UPR_Main_Loader_2026-12-11_R20.zip`;
+the working tree is back to R19 (commit 0e39b94), byte-identical to the R19 ZIP.
 Superseded: [December 9 R18](CLIENT_MAIN_LOADER_2026-12-09.md) — client layout 12/9:
 `PROPERTY.CondoUnitNullFlag` renamed `CondoUnitInd` (R16/R17 databases: `sp_rename`, values kept);
 report renamed `scripts/report_condo_unit_ind.sql`.

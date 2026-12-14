@@ -6,6 +6,7 @@
 > decisions are still open) and R15 (regressions). Earlier: R14 [listing speed, search by address](CLIENT_MAIN_LOADER_2026-11-11.md),
 > R13 [data structure changes and index review](CLIENT_MAIN_LOADER_2026-11-06.md).
 > Includes R11 [C Number rule](CLIENT_MAIN_LOADER_2026-11-02.md) and R12 [layout check](CLIENT_MAIN_LOADER_2026-11-03.md).
+> R20 ([guide](CLIENT_MAIN_LOADER_2026-12-11.md), 12/11) was withdrawn on 12/14 at the client's request; R19 stays current.
 > Earlier delivery notes: git history and `SESSION_HANDOVER.md`.
 > The sections below describe the original September 2026 package.
 

@@ -1,3 +1,22 @@
+# December 14 — R20 withdrawn, R19 stays current
+
+R20 (12/11, never committed) answered the client's 12/11 message with code: one record per account
+(rows without a unit number on a Condo account -> Review, MA Condo account rule using SDAT CondoUnit,
+SDAT-only mixed accounts -> Review) and NULL-LUCategory MA records no longer typing SDAT rows. Client
+12/14: "You seems to be mixing things up here. Process should remain as previous rules. Our concern
+should be SDAT CondoUnit with value or no value. We have resolved all issues with MA ... This will
+require me to do a lot of retesting again." R20 withdrawn: loader, report, tests and docs restored to
+HEAD (0e39b94 = R19; delivered files verified byte-identical to UPR_Main_Loader_2026-12-10_R19.zip).
+Kept: CLIENT_MAIN_LOADER_2026-12-11.md with a WITHDRAWN banner (the client saw it) and the R20 ZIP in the
+folder (user may delete it). Lesson: the 12/11 message asked for a check ("only flag CondoUnit = Null",
+already true in R19) and a question (NULL LUCategory); answer such messages in text unless the client
+asks for a change explicitly, and never touch MA rules without an explicit request.
+R19 behavior the client was told about (12/14 reply): MA record with NULL LUCategory = Property type
+UNKNWN unless its account is a Complex or it shares a full address with a typed MA record of its
+account; never Condo, never flagged. Known R19 edge, left as is unless the client asks: an SDAT row
+(account not in MA, no CondoUnit) whose street address has only MA records without LUCategory takes
+type UNKNWN and is NOT flagged (MA_ADDRESS_TYPE counts NULL as 'UNKNWN'); R20 had flagged it.
+
 # Current — December 10 R19 client answers of 12/10
 
 R18 (12-09, column rename) was delivered but NOT committed when R19 was built (working tree held R18 +
